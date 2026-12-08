@@ -138,7 +138,11 @@ async function initialize() {
         getTrackChanges: () => appState.config.trackChangesEnabled,
         setAutoApply: (value) => {
             appState.config.autoApplyChanges = value === true;
-            persistSettings(appState);
+            try {
+                persistSettings(appState);
+            } catch (e) {
+                addLog(`Failed to save auto-apply setting: ${e.message}`, 'error');
+            }
             addLog(value
                 ? 'Auto-apply enabled. Proposed changes will write automatically; some structural changes may not be tracked.'
                 : 'Auto-apply disabled — proposed changes will wait for your review.',

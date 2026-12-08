@@ -87,3 +87,38 @@ test('re-applying the current selection changes nothing', () => {
     applyChatSelection({ model: appState.config.providers[appState.config.backend].model });
     expect(localStorage.getItem('wordAI.config')).toBe(null);
 });
+
+test('applyChatSelection syncs the active provider profile so switches survive reload', () => {
+    const { addProviderProfile } = require('../src/lib/provider-profile-actions.js');
+    const { normalizeConfig } = require('../src/taskpane/app-state.js');
+    appState.config.backend = 'gemini';
+    const entry = appState.config.providers.gemini;
+    addProviderProfile(entry);
+    initSettings();
+
+    applyChatSelection({ model: 'gemini-4-neon', thinkingLevel: 'xhigh' });
+
+    const saved = JSON.parse(localStorage.getItem('wordAI.config'));
+    const restored = normalizeConfig(defaultConfig(), saved);
+    expect(restored.providers.gemini.model).toBe('gemini-4-neon');
+    expect(restored.providers.gemini.thinkingLevel).toBe('xhigh');
+});
+
+test('applyChatSelection and saveSettings still refresh the composer pill when storage is unavailable', () => {
+    const onConfigChanged = jest.fn();
+    initSettings({ onConfigChanged });
+    const spy = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        const err = new Error('The quota has been exceeded.');
+        err.name = 'QuotaExceededError';
+        throw err;
+    });
+
+    applyChatSelection({ model: 'gemini-4-neon' });
+    expect(onConfigChanged).toHaveBeenCalledTimes(1);
+
+    el('backendSelect').value = 'gemini';
+    el('backendSelect').dispatchEvent(new Event('change'));
+    expect(onConfigChanged).toHaveBeenCalledTimes(2);
+    expect(el('settingsSaveStatus').textContent).toMatch(/storage is full/i);
+    spy.mockRestore();
+});
