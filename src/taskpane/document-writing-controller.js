@@ -1,7 +1,10 @@
 import {
     normalizeWritingSettings, parseWritingDetection, sampleWritingText,
     writingDetectionMessages, WRITING_FIELDS, WRITING_OPTIONS,
+    writingDetectionBackend, WRITING_DETECTION_TIMEOUT_MS,
 } from '../lib/document-writing-settings.js';
+
+export { writingDetectionBackend, WRITING_DETECTION_TIMEOUT_MS };
 
 export function createDocumentWritingController({
     identity, readText, getBackendConfig = () => ({}), classify, log, storage = globalThis.localStorage,

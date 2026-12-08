@@ -104,14 +104,14 @@ async function initialize() {
         }
     }
 
-    const { createDocumentWritingController } = await loadLazyModule('document-writing',
+    const { createDocumentWritingController, writingDetectionBackend, WRITING_DETECTION_TIMEOUT_MS } = await loadLazyModule('document-writing',
         () => import(/* webpackChunkName: "document-writing" */ './document-writing-controller.js'));
     const documentWriting = createDocumentWritingController({
         identity: localIdentity,
         readText: () => extractDocumentStructured({ richness: 'plain' }),
         getBackendConfig: getActiveBackendConfig,
         classify: (messages, signal, log, backend) => sendMessages(
-            { ...backend, maxRetries: 0 }, messages, log, signal, 20000),
+            writingDetectionBackend(backend), messages, log, signal, WRITING_DETECTION_TIMEOUT_MS),
         log: addLog,
     });
     void loadLazyModule('document-type-view', () => import(/* webpackChunkName: "document-type-view" */ './ui/document-type-view.js'))

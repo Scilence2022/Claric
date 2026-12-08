@@ -1168,3 +1168,56 @@ test.each(['leading deletion only', 'unexplained preflight difference', 'unexpla
             expect(applied.errors[0]).toMatch(/read-back differs/);
         } else expect(applied).toMatchObject({ amendmentsApplied: 1, errors: [] });
     });
+
+test('long paragraphs with many word insertions and frequent-word edits stay well below the candidate limit', async () => {
+    const before = 'In the original ProGenFixer study, we identified repetitive regions as the main source of its remaining errors and noted that its fixed coverage thresholds might need manual adjustment at low depth [3]. ProGenFixer 1.1 opens a candidate region where the read coverage of the reference k-mers drops below a threshold (−c, default 3) and resolves it by assembling a path between two flanking anchor k-mers whose coverage reaches a second threshold (−a, default 8) [3]. Two properties of this design hide variation in repeats (Fig. 1A). First, when a variant is carried by one of n identical copies, the reference k-mers at that position are still supplied by the other n − 1 copies, so their coverage falls by only 1/n and no candidate region opens. Second, adding or removing one unit of a tandem array that is longer than k plus the unit length creates no k-mer that is absent from the reference; only the multiplicities change. Here we describe ProGenFixer 2.0, which recovers both classes of variant without read mapping. Version 2.0 keeps the overall workflow of version 1.1 and its conservative correction policy, and answers both blind spots with the steps shown in Fig. 1E and listed in Table 1. It introduces back-fill of read-specific k-mers: alleles are assembled from read k-mers that are absent from the reference and anchored to reference k-mers on both sides, including alleles whose anchors occur in more than one copy. Each allele it assembles is placed at every consistent pair of anchor occurrences; an allele with a single placement is emitted directly, whereas an allele with several candidate copies becomes a repeat event. Tandem arrays longer than k plus their unit are located in the reference. A single pass over the reads then collects two kinds of evidence: reads (or read pairs) that link an allele to sequence unique to one candidate copy (Fig. 1B), and reads that span a tandem array between its unique flanks (Fig. 1C). Local assembly gains safeguards against paths that merely copy another repeat copy, and the assembly threshold −a is derived from the k-mer depth when it is not set by the user (Fig. 1D). All new outputs are reported in the VCF, with a SOURCE tag that records how each record was obtained and a FILTER value for records that are not applied, and in a per-iteration repeat report (Supplementary Methods S2). Version 2.0 also accepts k-mers of up to 63 bases and offers a Bloom-filter pre-pass that keeps sequencing errors out of the k-mer table. We evaluate the new version on simulated repeat-rich genomes, on the native repeat architecture of E. coli, on real reads at reduced depth and on the three real resequencing datasets of the original study, and we measure the effect of the k-mer size and of the pre-pass. The guiding principle of the original tool is retained: a change is written into the corrected genome only when the reads support it unambiguously, and every other candidate is reported for review.';
+    const after = 'In the original ProGenFixer study, we identified repetitive regions as the main source of its remaining errors and noted that its fixed coverage thresholds might require manual adjustment at low depth [3]. ProGenFixer 1.1 opens a candidate region where read coverage of reference k-mers drops below a threshold (−c, default 3) and resolves it by assembling a path between two flanking anchor k-mers whose coverage reaches a second threshold (−a, default 8) [3]. Two properties of this design obscure variation in repeats (Fig. 1A). First, when a variant is carried by one of n identical copies, the reference k-mers at that position are still supplied by the other n − 1 copies, so their coverage falls by only 1/n and no candidate region is opened. Second, adding or removing one unit of a tandem array longer than k plus the unit length creates no k-mer absent from the reference; only k-mer multiplicities change. Here, we describe ProGenFixer 2.0, which recovers both classes of variants without read mapping. Version 2.0 retains the overall workflow and conservative correction policy of version 1.1 while addressing both blind spots through the steps shown in Fig. 1E and listed in Table 1. It introduces back-fill of read-specific k-mers: alleles are assembled from read k-mers absent from the reference and anchored to reference k-mers on both sides, including alleles whose anchors occur in multiple copies. Each assembled allele is placed at every consistent pair of anchor occurrences; an allele with a single placement is emitted directly, whereas one with multiple candidate copies becomes a repeat event. Tandem arrays longer than k plus their unit length are located in the reference. A single pass over the reads then collects two types of evidence: reads (or read pairs) that link an allele to sequence unique to one candidate copy (Fig. 1B), and reads that span a tandem array between its unique flanks (Fig. 1C). Local assembly incorporates safeguards against paths that merely reproduce another repeat copy, and the assembly threshold −a is derived from the k-mer depth when not specified by the user (Fig. 1D). All new outputs are reported both in the VCF—with a SOURCE tag indicating how each record was obtained and a FILTER value for records that are not applied—and in a per-iteration repeat report (Supplementary Methods S2). Version 2.0 also supports k-mers of up to 63 bases and provides a Bloom-filter pre-pass that excludes sequencing errors from the k-mer table. We evaluate the new version on simulated repeat-rich genomes, the native repeat architecture of E. coli, real reads at reduced depth, and the three real resequencing datasets from the original study, and we assess the effects of k-mer size and the pre-pass. The guiding principle of the original tool is retained: a change is written into the corrected genome only when the reads support it unambiguously, and every other candidate is reported for review.';
+    const w = world([{ text: before }], { nativeReviewed: true });
+    await applyTokenMapStrategy(w.context, w.scope, before, after, jest.fn(), { paragraph: true, nativeTargets: true });
+    expect(w.state().text).toBe(after);
+    const searched = w.scope.search.mock.calls.map(([needle]) => needle);
+    expect(searched).not.toContain(' ');
+    expect(searched).not.toContain('e');
+    expect(searched).not.toContain('the');
+});
+
+test('overlapping context windows for nearby frequent-word edits never create false duplicate ambiguities', async () => {
+    const before = 'Alpha of beta of gamma, delta of epsilon of zeta, eta of theta of iota, kappa of lambda.';
+    const after = 'Alpha from beta in gamma, delta of epsilon of zeta, eta of theta of iota, kappa of lambda.';
+    const w = world([{ text: before }], { nativeReviewed: true });
+    await applyTokenMapStrategy(w.context, w.scope, before, after, jest.fn(), { paragraph: true, nativeTargets: true });
+    expect(w.state().text).toBe(after);
+    expect(w.scope.search.mock.calls.map(([needle]) => needle)).not.toContain('of');
+});
+
+test('bookmark staging refreshes boundary fingerprints when Word alters boundary OOXML during insertBookmark', async () => {
+    const text = 'Table 3. Real resequencing datasets at full depth.';
+    const after = 'Table 3. Real resequencing datasets at full depth (revised).';
+    const w = world([{ text }], { nativeReviewed: true });
+    const parsed = await parseDocument();
+    const origInsertBookmark = w.scope.insertBookmark;
+    // Simulate Word adding an rPr change or restructuring runs on the bookmarked paragraph.
+    let bookmarked = false;
+    const origGetOoxml = w.scope.getOoxml;
+    w.scope.getOoxml = jest.fn(() => {
+        const res = origGetOoxml();
+        if (!bookmarked) return res;
+        return { value: res.value.replace('<w:p ', '<w:p ').replace('<w:r>', '<w:ins w:id="90" w:author="Word"><w:r>').replace('</w:r>', '</w:r></w:ins>') };
+    });
+    w.scope.insertBookmark = (name) => {
+        bookmarked = true;
+        return origInsertBookmark(name);
+    };
+    const chunk = { id: 'chunk-7', startIndex: 0, endIndex: 0, paragraphs: parsed.paragraphs };
+    const bookmarks = await bookmarkChunkRanges([chunk]);
+    const result = await applyChunkResults(
+        [{ chunkId: 'chunk-7', status: 'fulfilled', amendment: after, chunk }],
+        bookmarks,
+        {
+            log: jest.fn(),
+            chunkRevisionFingerprints: new Map([['chunk-7', chunk.paragraphs.map((p) => p.revisionFingerprint)]]),
+        }
+    );
+    expect(result).toMatchObject({ amendmentsApplied: 1, errors: [] });
+    expect(w.state().text).toBe(after);
+});

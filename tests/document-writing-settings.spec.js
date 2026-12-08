@@ -1,7 +1,7 @@
 /** @jest-environment jsdom */
 
 import { readFileSync } from 'node:fs';
-import { withWritingSettings } from '../src/lib/document-writing-settings.js';
+import { withWritingSettings, writingDetectionBackend, WRITING_DETECTION_TIMEOUT_MS } from '../src/lib/document-writing-settings.js';
 import { createDocumentWritingController } from '../src/taskpane/document-writing-controller.js';
 import { initDocumentTypeView } from '../src/taskpane/ui/document-type-view.js';
 import { initDocumentWritingView } from '../src/taskpane/ui/document-writing-view.js';
@@ -240,4 +240,24 @@ test('refreshing an empty document clears the prior detected type and type sugge
     expect(controller.settings.detectedType).toBe('');
     expect(view().suggestion.values).toEqual({ style: 'technical', language: 'zh-Hans' });
     expect(deps.classify).toHaveBeenCalledTimes(1);
+});
+
+test('writingDetectionBackend lowers heavy thinking levels for classification without injecting reasoning on generic defaults', () => {
+    expect(WRITING_DETECTION_TIMEOUT_MS).toBeGreaterThanOrEqual(45000);
+    expect(writingDetectionBackend({ provider: 'gemini', model: 'gemini-4-neon', thinkingLevel: 'high' }))
+        .toMatchObject({ maxRetries: 0, thinkingLevel: 'low' });
+    expect(writingDetectionBackend({ provider: 'gemini', model: 'gemini-4-neon', thinkingLevel: 'default' }))
+        .toMatchObject({ maxRetries: 0, thinkingLevel: 'low' });
+    expect(writingDetectionBackend({ provider: 'gemini', model: 'gemini-2.5-pro', thinkingLevel: 'high' }))
+        .toMatchObject({ maxRetries: 0, thinkingLevel: 'none' });
+    expect(writingDetectionBackend({ provider: 'custom', model: 'my-model', thinkingLevel: 'default' }))
+        .toMatchObject({ maxRetries: 0, thinkingLevel: 'default' });
+    expect(writingDetectionBackend({ provider: 'custom', model: 'my-model', thinkingLevel: 'high' }))
+        .toMatchObject({ maxRetries: 0, thinkingLevel: 'low' });
+    expect(writingDetectionBackend({ provider: 'claude', model: 'claude-sonnet-4-6', thinkingLevel: 'high' }))
+        .toMatchObject({ maxRetries: 0, thinkingLevel: 'off' });
+    expect(writingDetectionBackend({ provider: 'zhongkeyu', model: 'claude-opus-5-5', thinkingLevel: 'high' }))
+        .toMatchObject({ maxRetries: 0, thinkingLevel: 'low' });
+    expect(writingDetectionBackend({ provider: 'deepseek', model: 'deepseek-v4-pro', thinkingLevel: 'default' }))
+        .toMatchObject({ maxRetries: 0, thinkingLevel: 'off' });
 });

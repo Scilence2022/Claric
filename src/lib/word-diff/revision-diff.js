@@ -11,6 +11,129 @@ import { queueRevisionRead, resolveRevisionRead, revisionTextState, normalizeRev
 const MAX_TARGETS = 256;
 const MAX_CANDIDATES = 1024;
 const READ_BATCH_SIZE = 24;
+const MAX_ANCHOR_CHARS = 64;
+const CONTEXT_SEARCH_THRESHOLD = 4;
+const MAX_CONTEXT_CHARS = 200;
+const SEARCH_OPTIONS = { matchCase: true, matchWholeWord: false, matchWildcards: false,
+    ignorePunct: false, ignoreSpace: false, matchPrefix: false, matchSuffix: false };
+
+function prevScalarStart(text, pos) {
+    if (pos <= 0) return 0;
+    const low = text.charCodeAt(pos - 1);
+    if (pos >= 2 && low >= 0xdc00 && low <= 0xdfff) {
+        const high = text.charCodeAt(pos - 2);
+        if (high >= 0xd800 && high <= 0xdbff) return pos - 2;
+    }
+    return pos - 1;
+}
+
+function nextScalarEnd(text, pos) {
+    if (pos >= text.length) return text.length;
+    const high = text.charCodeAt(pos);
+    if (pos + 1 < text.length && high >= 0xd800 && high <= 0xdbff) {
+        const low = text.charCodeAt(pos + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) return pos + 2;
+    }
+    return pos + 1;
+}
+
+function isUniqueOccurrence(haystack, needle, start) {
+    return needle.length > 0 && haystack.indexOf(needle) === start && haystack.indexOf(needle, start + 1) === -1;
+}
+
+function countOccurrences(haystack, needle) {
+    if (!needle) return 0;
+    let count = 0;
+    let index = 0;
+    while ((index = haystack.indexOf(needle, index)) !== -1) {
+        count++;
+        index += needle.length;
+    }
+    return count;
+}
+
+/** Bounds of the single editable segment containing [start, end), excluding
+ * protected spans and paragraph/tab boundaries. */
+function editableBounds(state, start, end) {
+    const segment = state.segments.find((seg) => seg.start <= start && end <= seg.start + seg.text.length);
+    if (!segment) return { minStart: start, maxEnd: end };
+    let minStart = segment.start;
+    let maxEnd = segment.start + segment.text.length;
+    for (const span of state.protectedSpans) {
+        if (span.end <= start) minStart = Math.max(minStart, span.end);
+        else if (span.start >= end) maxEnd = Math.min(maxEnd, span.start);
+        else return { minStart: start, maxEnd: end };
+    }
+    for (let i = start - 1; i >= minStart; i--) {
+        if (state.text[i] === '\n' || state.text[i] === '\t') { minStart = i + 1; break; }
+    }
+    for (let i = end; i < maxEnd; i++) {
+        if (state.text[i] === '\n' || state.text[i] === '\t') { maxEnd = i; break; }
+    }
+    return { minStart, maxEnd };
+}
+
+/** Expand a single-scalar insertion anchor inside its editable segment when
+ * doing so yields a unique needle in visible text (avoids hundreds of matches
+ * for spaces or common letters while keeping the exact insertion boundary). */
+function expandUniqueAnchor(state, start, end, direction) {
+    const initial = state.text.slice(start, end);
+    if (isUniqueOccurrence(state.text, initial, start)) return { start, text: initial };
+    const { minStart, maxEnd } = editableBounds(state, start, end);
+    if (direction === 'left') {
+        let s = start;
+        while (s > minStart) {
+            const next = prevScalarStart(state.text, s);
+            if (end - next > MAX_ANCHOR_CHARS) break;
+            s = next;
+            const candidate = state.text.slice(s, end);
+            if (isUniqueOccurrence(state.text, candidate, s)) return { start: s, text: candidate };
+        }
+    } else {
+        let e = end;
+        while (e < maxEnd) {
+            const next = nextScalarEnd(state.text, e);
+            if (next - start > MAX_ANCHOR_CHARS) break;
+            e = next;
+            const candidate = state.text.slice(start, e);
+            if (isUniqueOccurrence(state.text, candidate, start)) return { start, text: candidate };
+        }
+    }
+    return { start, text: initial };
+}
+
+/** Build a unique editable context window around a high-frequency target so
+ * Word searches only inside that local window before scope-relative verification. */
+function buildUniqueSearchContext(state, target) {
+    if (!state || countOccurrences(state.text, target.text) <= CONTEXT_SEARCH_THRESHOLD) return null;
+    const end = target.start + target.text.length;
+    const { minStart, maxEnd } = editableBounds(state, target.start, end);
+    let cs = target.start;
+    let ce = end;
+    while (cs > minStart || ce < maxEnd) {
+        let grew = false;
+        if (cs > minStart) {
+            const nextLeft = prevScalarStart(state.text, cs);
+            if (ce - nextLeft <= MAX_CONTEXT_CHARS) {
+                cs = nextLeft;
+                grew = true;
+                const candidate = state.text.slice(cs, ce);
+                if (isUniqueOccurrence(state.text, candidate, cs)) return { start: cs, text: candidate };
+            }
+        }
+        if (ce < maxEnd) {
+            const nextRight = nextScalarEnd(state.text, ce);
+            if (nextRight - cs <= MAX_CONTEXT_CHARS) {
+                ce = nextRight;
+                grew = true;
+                const candidate = state.text.slice(cs, ce);
+                if (isUniqueOccurrence(state.text, candidate, cs)) return { start: cs, text: candidate };
+            }
+        }
+        if (!grew) break;
+    }
+    return null;
+}
 
 /** A native prefix ending inside a field result or instruction. Editable
  * targets never lie inside a field; Mac Word can still export such a prefix
@@ -62,13 +185,13 @@ function planEdits(state, after, granularity) {
             const next = Array.from(state.text.slice(hunk.start))[0];
             const protectedAt = (position) => state.protectedSpans.some(({ start, end }) => position >= start && position < end);
             if (prior && prior !== '\n' && prior !== '\t' && !protectedAt(hunk.start - prior.length)) {
-                const anchor = target(hunk.start - prior.length, prior);
                 if (protectedAt(hunk.start)) {
                     // After the last prose character is also the start of
                     // the next math/field zone. Mac Word can absorb that
                     // insertion into the object. Move it inside the prose
                     // when the trailing scalar permits an exact rotation;
                     // otherwise replace only the proven prose character.
+                    const anchor = target(hunk.start - prior.length, prior);
                     const preceding = Array.from(state.text.slice(0, hunk.start - prior.length)).pop();
                     if (hunk.text.endsWith(prior) && (!preceding
                         || (preceding !== '\n' && preceding !== '\t'
@@ -84,7 +207,8 @@ function planEdits(state, after, granularity) {
                         hunk.targets.push(anchor);
                     }
                 } else {
-                    hunk.anchor = anchor;
+                    const expanded = expandUniqueAnchor(state, hunk.start - prior.length, hunk.start, 'left');
+                    hunk.anchor = target(expanded.start, expanded.text);
                     hunk.location = Word.InsertLocation.after;
                 }
             } else if (prior && protectedAt(hunk.start - prior.length) && next && next !== '\n' && next !== '\t'
@@ -107,7 +231,8 @@ function planEdits(state, after, granularity) {
                     hunk.targets.push(anchor);
                 }
             } else if (next && next !== '\n' && next !== '\t' && !protectedAt(hunk.start)) {
-                hunk.anchor = target(hunk.start, next);
+                const expanded = expandUniqueAnchor(state, hunk.start, hunk.start + next.length, 'right');
+                hunk.anchor = target(expanded.start, expanded.text);
                 hunk.location = Word.InsertLocation.before;
             } else if ((!hunk.start || hunk.start === state.text.length)
                 && !state.protectedSpans.some(({ start, end }) => hunk.start >= start && hunk.start <= end)) {
@@ -170,24 +295,89 @@ async function prepareWriteRanges(context, hunks) {
     }
 }
 
-async function locate(context, scope, targets, options, allowSplit = true, nativeProjection = null, xmlBaseline = null) {
-    const searches = new Map();
-    for (const { text } of targets) {
-        if (searches.has(text)) continue;
-        const matches = scope.search(text, { matchCase: true, matchWholeWord: false, matchWildcards: false,
-            ignorePunct: false, ignoreSpace: false, matchPrefix: false, matchSuffix: false });
-        matches.load('items');
-        searches.set(text, matches);
+async function locate(context, scope, targets, options, allowSplit = true, nativeProjection = null, xmlBaseline = null, state = null) {
+    // High-frequency targets (e.g. "the", ",", " ") can generate hundreds of
+    // search matches each in long paragraphs. First narrow them with a unique
+    // editable context window, then verify every resulting target range against
+    // the full scope (prefix, content and OOXML) as usual.
+    const uniqueTargets = new Map();
+    for (const item of targets) {
+        const key = JSON.stringify([item.start, item.text]);
+        if (!uniqueTargets.has(key)) uniqueTargets.set(key, item);
     }
-    if (searches.size) await syncLocationRead(context, 'native search results');
+    const plannedContexts = new Map();
+    const contextSearches = new Map();
+    if (state) {
+        for (const [key, item] of uniqueTargets) {
+            const ctx = buildUniqueSearchContext(state, item);
+            if (!ctx) continue;
+            plannedContexts.set(key, ctx);
+            if (!contextSearches.has(ctx.text)) {
+                const matches = scope.search(ctx.text, SEARCH_OPTIONS);
+                matches.load('items');
+                contextSearches.set(ctx.text, matches);
+            }
+        }
+        if (contextSearches.size) await syncLocationRead(context, 'native context search results');
+        let contextMatchCount = 0;
+        for (const matches of contextSearches.values()) contextMatchCount += matches.items.length;
+        if (contextMatchCount > MAX_CANDIDATES) {
+            throw new RevisionSafetyError('Too many ambiguous revision matches. Use a smaller selection.');
+        }
+    }
+    // Assign each unique (start, text) target to exactly one search source so
+    // overlapping contexts never feed the same physical occurrence twice.
+    const scopedSearches = new Map(); // JSON([ctxText, targetText]) -> { ranges, text, allowedStarts }
+    const directSearches = new Map(); // targetText -> { text, allowedStarts, matches }
+    for (const [key, item] of uniqueTargets) {
+        const ctx = plannedContexts.get(key);
+        const ctxRanges = ctx ? contextSearches.get(ctx.text)?.items : null;
+        if (ctx && ctxRanges && ctxRanges.length > 0 && ctxRanges.length <= CONTEXT_SEARCH_THRESHOLD * 2
+            && ctxRanges.every((r) => typeof r.search === 'function')) {
+            const pairKey = JSON.stringify([ctx.text, item.text]);
+            let entry = scopedSearches.get(pairKey);
+            if (!entry) {
+                entry = {
+                    text: item.text,
+                    allowedStarts: new Set(),
+                    matchGroups: ctxRanges.map((ctxRange) => {
+                        const matches = ctxRange.search(item.text, SEARCH_OPTIONS);
+                        matches.load('items');
+                        return matches;
+                    }),
+                };
+                scopedSearches.set(pairKey, entry);
+            }
+            entry.allowedStarts.add(item.start);
+        } else {
+            let entry = directSearches.get(item.text);
+            if (!entry) {
+                const matches = scope.search(item.text, SEARCH_OPTIONS);
+                matches.load('items');
+                entry = { text: item.text, allowedStarts: new Set(), matches };
+                directSearches.set(item.text, entry);
+            }
+            entry.allowedStarts.add(item.start);
+        }
+    }
+    if (directSearches.size || scopedSearches.size) await syncLocationRead(context, 'native search results');
     const candidates = [];
-    for (const [text, matches] of searches) {
-        for (const range of matches.items) candidates.push({ text, range });
+    for (const entry of directSearches.values()) {
+        for (const range of entry.matches.items) {
+            candidates.push({ text: entry.text, range, allowedStarts: entry.allowedStarts });
+        }
+    }
+    for (const entry of scopedSearches.values()) {
+        for (const matches of entry.matchGroups) {
+            for (const range of matches.items) {
+                candidates.push({ text: entry.text, range, allowedStarts: entry.allowedStarts });
+            }
+        }
     }
     if (candidates.length > MAX_CANDIDATES) throw new RevisionSafetyError('Too many ambiguous revision matches. Use a smaller selection.');
     const verified = new Map();
     const duplicates = new Map();
-    const needed = new Set(targets.map((target) => JSON.stringify([target.start, target.text])));
+    const needed = new Set(uniqueTargets.keys());
     // Verify both content and final-view position. Nth raw search matches
     // are unsafe when old deletions contain the same word as visible text.
     for (let start = 0; start < candidates.length; start += READ_BATCH_SIZE) {
@@ -248,6 +438,7 @@ async function locate(context, scope, targets, options, allowSplit = true, nativ
             const offset = candidate.currentPrefix && xmlBaseline === null
                 ? nativeProjection ? nativeProjection.offsets[prefix.length] : prefix.length
                 : prefixText.length;
+            if (!candidate.allowedStarts.has(offset)) continue;
             const key = JSON.stringify([offset, candidate.text]);
             if (!needed.has(key)) continue;
             selected.push({ ...candidate, key, xml: candidate.xml || queueRevisionRead(candidate.range, { paragraph: true }) });
@@ -409,14 +600,14 @@ export async function tryRevisionDiff(context, range, before, after, log = () =>
         const ownsTracking = options.trackChanges !== false;
         if (ownsTracking && !hostSupportsTrackedChanges()) throw new RevisionSafetyError('This Word host cannot enable tracked changes.');
         if (opaqueObjects) {
-            await locate(context, range, [...proseProofTargets(state), ...targets], options, true, null, state.text);
+            await locate(context, range, [...proseProofTargets(state), ...targets], options, true, null, state.text, state);
             log('Verified all editable prose against native ranges and OOXML positions; native objects remain protected.', 'info');
         } else if (reviewedDeletion) {
             // Shorter native prefixes can omit the extra deletion. Locate by
             // XML offsets and still require each target's native text and XML.
-            await locate(context, range, targets, options, true, null, state.text);
+            await locate(context, range, targets, options, true, null, state.text, state);
             log('Verified edit positions against OOXML after Word included a tracked deletion in its reviewed text.', 'info');
-        } else await locate(context, range, targets, options, true, nativeProjection);
+        } else await locate(context, range, targets, options, true, nativeProjection, null, state);
         await prepareWriteRanges(context, hunks);
         if (ownsTracking) context.document.load('changeTrackingMode');
         const baseline = queueRevisionRead(range, readOptions);
