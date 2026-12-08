@@ -45,7 +45,7 @@ import { TOOL_LOOP_LIMITS } from '../../lib/tool-registry.js';
 import { applyTheme, normalizeThemePreference } from './theme.js';
 import { normalizeContextBudget } from '../../lib/conversation-history.js';
 import { loadImportedSkills, addImportedSkill, removeImportedSkill } from '../../lib/skill-store.js';
-import { appState, getActiveBackendConfig, getActiveImageConfig, persistSettings } from '../app-state.js';
+import { appState, getActiveBackendConfig, getActiveImageConfig, persistSettings, isQuotaExceededError } from '../app-state.js';
 import { BUILTIN_SKILLS, RESERVED_MCP_SKILL } from '../skills.js';
 import { addLog, setConnectionStatus } from './status-bar.js';
 
@@ -486,13 +486,18 @@ function saveSettings() {
         persistSettings(appState);
         updateSaveStatus('Saved on this device');
         addLog('Settings saved.', 'success');
-        _onConfigChanged();
-        const identity = modelConnectionIdentity(config.backend, config.providers[config.backend]);
-        if (identity !== _probedConnection) void testConnectionUI();
     } catch (e) {
-        updateSaveStatus('Save failed. Try again.', true);
+        updateSaveStatus(
+            isQuotaExceededError(e)
+                ? 'Save failed: browser storage is full.'
+                : 'Save failed. Try again.',
+            true
+        );
         addLog(`Failed to save settings: ${e.message}`, 'error');
     }
+    _onConfigChanged();
+    const identity = modelConnectionIdentity(config.backend, config.providers[config.backend]);
+    if (identity !== _probedConnection) void testConnectionUI();
 }
 
 /**
@@ -529,6 +534,7 @@ export function applyChatSelection({ model, thinkingLevel } = {}) {
         }
     }
     if (changed.length === 0) return;
+    syncActiveProviderProfile(entry);
     // Mirror the selection into the form: syncChatFormToProvider treats the
     // visible inputs as authoritative, so stale fields would overwrite this
     // commit on the next settings edit.
@@ -539,7 +545,6 @@ export function applyChatSelection({ model, thinkingLevel } = {}) {
         persistSettings(appState);
     } catch (e) {
         addLog(`Failed to save selection: ${e.message}`, 'error');
-        return;
     }
     for (const message of changed) addLog(message, 'info');
     _onConfigChanged();

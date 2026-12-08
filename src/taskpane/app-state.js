@@ -370,11 +370,175 @@ export function loadSettings(state = appState, log = console.warn) {
 }
 
 /**
+ * True when an error from localStorage.setItem indicates the browser's
+ * storage quota was exceeded (covers WebKit/WKWebView, Chromium/WebView2,
+ * and Firefox error shapes).
+ *
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+export function isQuotaExceededError(err) {
+    if (!err || typeof err !== 'object') return false;
+    const e = /** @type {{name?: string, code?: number, message?: string}} */ (err);
+    return e.name === 'QuotaExceededError'
+        || e.name === 'NS_ERROR_DOM_QUOTA_REACHED'
+        || e.code === 22
+        || e.code === 1014
+        || /quota/i.test(String(e.message || ''));
+}
+
+const SETTINGS_STORAGE_HEADROOM_CHARS = 65_536;
+
+function isHistoryIndexKey(key) {
+    return key === 'wordAI.sessions.index'
+        || (key.startsWith('claric.history.') && key.endsWith('.index'));
+}
+
+function isStandaloneSessionKey(key) {
+    return key.startsWith('wordAI.session.')
+        || (key.startsWith('claric.history.') && key.includes('.session.'));
+}
+
+function isTransientUiStorageKey(key) {
+    return key === 'claric.inputHistory' || key.startsWith('claric.draft.');
+}
+
+/**
+ * Reclaims space from disposable chat-history keys (oldest sessions first)
+ * when browser localStorage is full, then writes `wordAI.config`. Never
+ * touches prompts, skills, or other user preferences.
+ *
+ * @param {string} serialized - JSON-encoded config payload
+ * @returns {boolean} True when `wordAI.config` was written successfully
+ * @private
+ */
+function reclaimStorageAndWriteConfig(serialized) {
+    const keys = [];
+    try {
+        for (let i = 0; i < localStorage.length; i++) {
+            const key = localStorage.key(i);
+            if (typeof key === 'string') keys.push(key);
+        }
+    } catch {
+        return false;
+    }
+
+    const targetFree = Math.max(serialized.length * 2, SETTINGS_STORAGE_HEADROOM_CHARS);
+    let freed = 0;
+    const tryWrite = () => {
+        try {
+            localStorage.setItem('wordAI.config', serialized);
+            return true;
+        } catch (err) {
+            if (!isQuotaExceededError(err)) throw err;
+            return false;
+        }
+    };
+
+    // Stage 1: remove standalone legacy/scoped session blobs.
+    for (const key of keys) {
+        if (!isStandaloneSessionKey(key)) continue;
+        const size = (localStorage.getItem(key) || '').length;
+        try { localStorage.removeItem(key); } catch { continue; }
+        freed += size;
+        if (freed >= targetFree && tryWrite()) return true;
+    }
+    if (freed > 0 && tryWrite()) return true;
+
+    // Stage 2: evict individual chat sessions oldest-first across every
+    // document/workspace history index before dropping whole indexes.
+    const indexBuckets = new Map();
+    const candidates = [];
+    for (const key of keys) {
+        if (!isHistoryIndexKey(key)) continue;
+        const raw = localStorage.getItem(key);
+        if (!raw) continue;
+        let parsed;
+        try { parsed = JSON.parse(raw); } catch {
+            try { localStorage.removeItem(key); } catch { /* ignore */ }
+            freed += raw.length;
+            continue;
+        }
+        const entries = parsed && parsed.version === 2 && Array.isArray(parsed.entries)
+            ? parsed.entries
+            : (Array.isArray(parsed) ? parsed : null);
+        if (!entries || entries.length === 0) {
+            try { localStorage.removeItem(key); } catch { /* ignore */ }
+            freed += raw.length;
+            continue;
+        }
+        indexBuckets.set(key, {
+            version2: !!(parsed && parsed.version === 2),
+            entries: [...entries],
+        });
+        for (const entry of entries) {
+            const updatedAt = entry && typeof entry.updatedAt === 'string' ? entry.updatedAt : '';
+            candidates.push({ key, entry, updatedAt });
+        }
+    }
+
+    if (freed > 0 && tryWrite()) return true;
+
+    candidates.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+    for (const candidate of candidates) {
+        const bucket = indexBuckets.get(candidate.key);
+        if (!bucket) continue;
+        const idx = bucket.entries.indexOf(candidate.entry);
+        if (idx === -1) continue;
+        const beforeSize = (localStorage.getItem(candidate.key) || '').length;
+        bucket.entries.splice(idx, 1);
+        if (bucket.entries.length === 0) {
+            try { localStorage.removeItem(candidate.key); } catch { /* ignore */ }
+            indexBuckets.delete(candidate.key);
+            freed += beforeSize;
+        } else {
+            const nextRaw = JSON.stringify(
+                bucket.version2 ? { version: 2, entries: bucket.entries } : bucket.entries
+            );
+            try {
+                localStorage.setItem(candidate.key, nextRaw);
+                freed += Math.max(0, beforeSize - nextRaw.length);
+            } catch {
+                // Rewriting a large index can fail on a 100%-full WebKit store
+                // before the old value is released; drop the oldest index key.
+                try { localStorage.removeItem(candidate.key); } catch { /* ignore */ }
+                indexBuckets.delete(candidate.key);
+                freed += beforeSize;
+            }
+        }
+        if (freed >= targetFree && tryWrite()) return true;
+    }
+    if (tryWrite()) return true;
+
+    // Stage 3 (last resort): clear transient unsent drafts and prompt recall.
+    for (const key of keys) {
+        if (!isTransientUiStorageKey(key)) continue;
+        try { localStorage.removeItem(key); } catch { /* ignore */ }
+    }
+    return tryWrite();
+}
+
+/**
  * Persists state.config to localStorage ('wordAI.config').
  *
+ * If localStorage is full of accumulated chat history (common on macOS Word's
+ * 5 MB WKWebView quota across multiple documents), evicts the oldest chat
+ * sessions first so Settings and model switching never break.
+ *
  * @param {object} [state] - App state (defaults to the shared appState)
- * @throws {Error} If localStorage write fails
+ * @throws {Error} If localStorage write fails even after quota recovery
  */
 export function persistSettings(state = appState) {
-    localStorage.setItem('wordAI.config', JSON.stringify(state.config));
+    const serialized = JSON.stringify(state.config);
+    try {
+        localStorage.setItem('wordAI.config', serialized);
+    } catch (err) {
+        if (isQuotaExceededError(err) && reclaimStorageAndWriteConfig(serialized)) {
+            if (typeof state.log === 'function') {
+                state.log('Browser storage was full; older chat history was trimmed to save settings.', 'warning');
+            }
+            return;
+        }
+        throw err;
+    }
 }

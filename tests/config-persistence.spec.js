@@ -384,3 +384,122 @@ describe('contextBudgetTokens normalization', () => {
         expect(normalizeConfig(defaultConfig(), { contextBudgetTokens: 0.1 }).contextBudgetTokens).toBe(1000);
     });
 });
+
+describe('persistSettings quota recovery', () => {
+    const { persistSettings, defaultConfig, isQuotaExceededError } = require('../src/taskpane/app-state.js');
+
+    function installQuotaStorage(limitChars) {
+        const store = new Map();
+        const totalChars = () => [...store.values()].reduce((sum, v) => sum + v.length, 0);
+        const mock = {
+            getItem: (key) => (store.has(key) ? store.get(key) : null),
+            setItem: (key, value) => {
+                const str = String(value);
+                const prev = store.has(key) ? store.get(key).length : 0;
+                if (totalChars() - prev + str.length > limitChars) {
+                    const err = new Error('The quota has been exceeded.');
+                    err.name = 'QuotaExceededError';
+                    throw err;
+                }
+                store.set(key, str);
+            },
+            removeItem: (key) => { store.delete(key); },
+            clear: () => { store.clear(); },
+            key: (i) => [...store.keys()][i] ?? null,
+            get length() { return store.size; },
+        };
+        const prev = global.localStorage;
+        global.localStorage = mock;
+        return {
+            store,
+            restore: () => { global.localStorage = prev; },
+        };
+    }
+
+    test('isQuotaExceededError matches WebKit, Chromium, and Firefox quota errors', () => {
+        expect(isQuotaExceededError({ name: 'QuotaExceededError' })).toBe(true);
+        expect(isQuotaExceededError({ name: 'NS_ERROR_DOM_QUOTA_REACHED' })).toBe(true);
+        expect(isQuotaExceededError({ code: 22 })).toBe(true);
+        expect(isQuotaExceededError({ message: 'The quota has been exceeded.' })).toBe(true);
+        expect(isQuotaExceededError(new Error('SecurityError'))).toBe(false);
+        expect(isQuotaExceededError(null)).toBe(false);
+    });
+
+    test('evicts oldest chat sessions across scopes to save settings without touching prompts or skills', () => {
+        const config = defaultConfig();
+        config.backend = 'gemini';
+        config.providers.gemini.apiKey = 'AQ.TestKey123';
+        config.providers.gemini.model = 'gemini-4-neon';
+        const configSize = JSON.stringify(config).length;
+
+        const scopeA = 'claric.history.%5B%22ws%22%2C%22docA%22%5D.index';
+        const scopeB = 'claric.history.%5B%22ws%22%2C%22docB%22%5D.index';
+        const oldEntry = { id: 's-old', updatedAt: '2026-01-01T00:00:00Z', session: { id: 's-old', messages: [{ text: 'a'.repeat(40000) }] } };
+        const midEntry = { id: 's-mid', updatedAt: '2026-06-01T00:00:00Z', session: { id: 's-mid', messages: [{ text: 'b'.repeat(40000) }] } };
+        const newEntry = { id: 's-new', updatedAt: '2026-12-01T00:00:00Z', session: { id: 's-new', messages: [{ text: 'c'.repeat(1000) }] } };
+        const payloadA = JSON.stringify({ version: 2, entries: [oldEntry, newEntry] });
+        const payloadB = JSON.stringify({ version: 2, entries: [midEntry] });
+
+        // Quota fits the two history indexes + prompts/skills, leaving no room for wordAI.config.
+        const prompts = JSON.stringify([{ id: 'p1', text: 'keep me' }]);
+        const skills = JSON.stringify([{ id: 'sk1', name: 'keep skill' }]);
+        const quota = payloadA.length + payloadB.length + prompts.length + skills.length + 100;
+        const { store, restore } = installQuotaStorage(quota);
+        try {
+            store.set('wordAI.prompts.amendment', prompts);
+            store.set('wordAI.skills.imported', skills);
+            store.set(scopeA, payloadA);
+            store.set(scopeB, payloadB);
+
+            const log = jest.fn();
+            persistSettings({ config, log });
+
+            expect(JSON.parse(store.get('wordAI.config')).providers.gemini.model).toBe('gemini-4-neon');
+            expect(store.get('wordAI.prompts.amendment')).toBe(prompts);
+            expect(store.get('wordAI.skills.imported')).toBe(skills);
+            // Oldest session evicted first; newest session in scopeA survived.
+            const remainingA = JSON.parse(store.get(scopeA));
+            expect(remainingA.entries.map((e) => e.id)).toEqual(['s-new']);
+            expect(log).toHaveBeenCalledWith(expect.stringMatching(/storage was full/i), 'warning');
+            expect(configSize).toBeGreaterThan(100);
+        } finally {
+            restore();
+        }
+    });
+
+    test('falls back to clearing standalone blobs and transient drafts if history eviction is not enough', () => {
+        const config = defaultConfig();
+        const configSize = JSON.stringify(config).length;
+        const { store, restore } = installQuotaStorage(configSize + 50);
+        try {
+            store.set('wordAI.session.legacy', 'x'.repeat(500));
+            store.set('claric.draft.doc1', 'y'.repeat(500));
+            store.set('claric.inputHistory', JSON.stringify(['z'.repeat(500)]));
+
+            persistSettings({ config, log: jest.fn() });
+            expect(store.has('wordAI.config')).toBe(true);
+            expect(store.has('wordAI.session.legacy')).toBe(false);
+        } finally {
+            restore();
+        }
+    });
+
+    test('rethrows non-quota storage errors without evicting history', () => {
+        const config = defaultConfig();
+        const store = new Map([['wordAI.sessions.index', '[{"id":"s1"}]']]);
+        const prev = global.localStorage;
+        global.localStorage = {
+            getItem: (k) => store.get(k) ?? null,
+            setItem: () => { throw new Error('SecurityError'); },
+            removeItem: (k) => store.delete(k),
+            key: (i) => [...store.keys()][i] ?? null,
+            get length() { return store.size; },
+        };
+        try {
+            expect(() => persistSettings({ config, log: jest.fn() })).toThrow('SecurityError');
+            expect(store.has('wordAI.sessions.index')).toBe(true);
+        } finally {
+            global.localStorage = prev;
+        }
+    });
+});
