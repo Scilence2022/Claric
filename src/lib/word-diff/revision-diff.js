@@ -1,21 +1,40 @@
 /** Map final-view differences to verified Word ranges, preserving earlier revisions. */
-import { textEditHunks, touchesProtectedSpan } from '../text-edit-plan.js';
+import { textEditHunks, touchesProtectedSpan, diffUnicodeScalars } from '../text-edit-plan.js';
 import DiffMatchPatch from './diff-wordmode.js';
 import { diff_sentenceMode } from './sentence-diff.js';
 import { recordNativeTextMismatch } from '../native-text-diagnostics.js';
 import { queueRevisionRead, resolveRevisionRead, revisionTextState, normalizeRevisionText,
-    RevisionSafetyError, MutationSafetyError, verifyMutationText, loadMutationVerifier, hostSupportsTrackedChanges,
+    RevisionSafetyError, MutationSafetyError, verifyMutationText, verifyMutationTextBatch,
+    loadMutationVerifier, hostSupportsTrackedChanges,
     normalizeWordText, textMismatchDetail, queueCurrentTextRead, wordErrorDetail, projectNativeText,
     matchesReviewedDeletion } from '../word-revisions.js';
 
 const MAX_TARGETS = 256;
 const MAX_CANDIDATES = 1024;
-const READ_BATCH_SIZE = 24;
+const READ_BATCH_SIZE = 32;
+const XML_READ_BATCH_SIZE = 24;
+const SEARCH_BATCH_SIZE = 48;
 const MAX_ANCHOR_CHARS = 64;
 const CONTEXT_SEARCH_THRESHOLD = 4;
 const MAX_CONTEXT_CHARS = 200;
+const CJK_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/;
 const SEARCH_OPTIONS = { matchCase: true, matchWholeWord: false, matchWildcards: false,
     ignorePunct: false, ignoreSpace: false, matchPrefix: false, matchSuffix: false };
+
+/**
+ * Single-use verified preflight plans keyed by Word.Range proxy.
+ * Avoids repeating search, prefix verification, and OOXML exports in the write
+ * pass of the same Word.run; always validated against a fresh baseline before
+ * any mutation is queued.
+ * @type {WeakMap<object, object>}
+ */
+const preflightPlanCache = new WeakMap();
+
+/** A paragraph with zero revisions, zero hidden runs, and zero protected objects. */
+function isPristineState(state) {
+    return !!(state && !state.hasRevisions && !state.hasHiddenContent
+        && !state.protectedStructure && !(state.protectedSpans && state.protectedSpans.length));
+}
 
 function prevScalarStart(text, pos) {
     if (pos <= 0) return 0;
@@ -160,7 +179,10 @@ function planEdits(state, after, granularity) {
     // which splits English rewrites into many edits inside otherwise whole words.
     const dmp = /** @type {any} */ (new DiffMatchPatch());
     const diff = granularity === 'word' ? (before, next) => dmp.diff_wordMode(before, next)
-        : granularity === 'sentence' ? diff_sentenceMode : undefined;
+        : granularity === 'sentence' ? diff_sentenceMode
+            : granularity === 'character' && (CJK_RE.test(state.text) || CJK_RE.test(after))
+                ? (before, next) => diffUnicodeScalars(before, next, { semanticCleanup: true })
+                : undefined;
     const hunks = textEditHunks(state.text, after, state.protectedSpans, diff)
         .map((hunk) => ({ ...hunk, targets: [], targetGroups: [], anchor: null, location: null }));
     for (const hunk of hunks) {
@@ -268,7 +290,7 @@ function planEdits(state, after, granularity) {
 /** Search-sized pieces are location evidence, not separate text mutations.
  * Combine only pieces from one visible segment; earlier deletion/insertion
  * boundaries remain disjoint. Prove each union before the first write. */
-async function prepareWriteRanges(context, hunks) {
+async function prepareWriteRanges(context, hunks, pristine = false) {
     const combined = [];
     for (const hunk of hunks) {
         // Equation-boundary insertions can become a one-character replacement.
@@ -280,13 +302,21 @@ async function prepareWriteRanges(context, hunks) {
             return range;
         });
     }
-    for (let start = 0; start < combined.length; start += READ_BATCH_SIZE) {
-        const batch = combined.slice(start, start + READ_BATCH_SIZE)
-            .map((target) => ({ ...target, read: queueRevisionRead(target.range, { paragraph: true }) }));
+    for (let start = 0; start < combined.length; start += XML_READ_BATCH_SIZE) {
+        const batch = combined.slice(start, start + XML_READ_BATCH_SIZE).map((target) => {
+            const currentText = pristine ? queueCurrentTextRead(target.range) : null;
+            return { ...target, currentText, read: currentText ? null : queueRevisionRead(target.range, { paragraph: true }) };
+        });
         await syncLocationRead(context, 'combined mutation ranges');
-        for (const { range, text, read } of batch) {
+        for (const { range, text, currentText, read } of batch) {
+            if (currentText) {
+                if (typeof currentText.value !== 'string' || normalizeWordText(currentText.value) !== text) {
+                    throw new RevisionSafetyError('Combined mutation range crosses hidden or protected content. No text was written.');
+                }
+                continue;
+            }
             if (!read) throw new RevisionSafetyError('Combined mutation range cannot be verified. No text was written.');
-            const state = resolveRevisionRead(range, read, { paragraph: true });
+            const state = resolveRevisionRead(range, read, { paragraph: true, includeFingerprint: false });
             if ((read.currentText && normalizeWordText(read.currentText.value) !== text)
                 || state.text !== text || state.hasHiddenContent || state.protectedStructure || state.protectedSpans.length) {
                 throw new RevisionSafetyError('Combined mutation range crosses hidden or protected content. No text was written.');
@@ -296,6 +326,7 @@ async function prepareWriteRanges(context, hunks) {
 }
 
 async function locate(context, scope, targets, options, allowSplit = true, nativeProjection = null, xmlBaseline = null, state = null) {
+    const pristine = isPristineState(state);
     // High-frequency targets (e.g. "the", ",", " ") can generate hundreds of
     // search matches each in long paragraphs. First narrow them with a unique
     // editable context window, then verify every resulting target range against
@@ -411,6 +442,7 @@ async function locate(context, scope, targets, options, allowSplit = true, nativ
             }
         }
         const selected = [];
+        const needXmlVerify = [];
         for (const candidate of batch) {
             if (candidate.currentPrefix && typeof candidate.currentPrefix.value !== 'string') {
                 throw new RevisionSafetyError('The current-view revision prefix is unreadable. Generate a fresh proposal.');
@@ -431,7 +463,7 @@ async function locate(context, scope, targets, options, allowSplit = true, nativ
             const prefixState = xmlBaseline !== null && candidate.currentPrefix && !prefix
                 ? { text: '', paragraphCount: 1 }
                 : candidate.currentPrefix && xmlBaseline === null ? null : revisionTextState(candidate.prefix.value,
-                    xmlBaseline === null ? options : { ...options, singleParagraphContent: true });
+                    xmlBaseline === null ? { ...options, includeFingerprint: false } : { ...options, singleParagraphContent: true, includeFingerprint: false });
             if (xmlBaseline !== null && prefixState.paragraphCount !== 1) continue;
             const prefixText = prefixState?.text;
             if (xmlBaseline !== null && !xmlBaseline.startsWith(prefixText)) continue;
@@ -441,16 +473,28 @@ async function locate(context, scope, targets, options, allowSplit = true, nativ
             if (!candidate.allowedStarts.has(offset)) continue;
             const key = JSON.stringify([offset, candidate.text]);
             if (!needed.has(key)) continue;
-            selected.push({ ...candidate, key, xml: candidate.xml || queueRevisionRead(candidate.range, { paragraph: true }) });
+            // For a proven-pristine paragraph (no revisions, hidden runs, or
+            // protected objects anywhere in its OOXML), native reviewed text
+            // and prefix offset already prove the sub-range without exporting
+            // a full OPC XML package per target.
+            if (pristine && xmlBaseline === null && candidate.currentContent) {
+                selected.push({ ...candidate, key, pristineVerified: true });
+            } else {
+                const entry = { ...candidate, key, pristineVerified: false, xml: candidate.xml || queueRevisionRead(candidate.range, { paragraph: true }) };
+                selected.push(entry);
+                if (candidate.currentContent) needXmlVerify.push(entry);
+            }
         }
         // Full OOXML exports are expensive in macOS Word. Read only the
-        // candidates at requested native offsets, rather than every repeated
-        // character match and every prefix in the paragraph.
-        if (selected.some((candidate) => candidate.currentContent)) await syncLocationRead(context, 'verified prose target XML');
+        // non-pristine candidates at requested native offsets, rather than
+        // every repeated character match and every prefix in the paragraph.
+        if (needXmlVerify.length) await syncLocationRead(context, 'verified prose target XML');
         for (const candidate of selected) {
-            const content = resolveRevisionRead(candidate.range, candidate.xml, { paragraph: true });
-            if (content.hasHiddenContent || (content.protectedStructure && !(options.nativeTargets && content.fieldOnlyProtection))
-                || content.protectedSpans.some(({ start, end }) => end > start) || content.text !== candidate.text) continue;
+            if (!candidate.pristineVerified) {
+                const content = resolveRevisionRead(candidate.range, candidate.xml, { paragraph: true, includeFingerprint: false });
+                if (content.hasHiddenContent || (content.protectedStructure && !(options.nativeTargets && content.fieldOnlyProtection))
+                    || content.protectedSpans.some(({ start, end }) => end > start) || content.text !== candidate.text) continue;
+            }
             const key = candidate.key;
             if (verified.has(key)) {
                 duplicates.set(key, [...(duplicates.get(key) || [{ ...candidate, range: verified.get(key) }]), candidate]);
@@ -475,15 +519,22 @@ async function locate(context, scope, targets, options, allowSplit = true, nativ
         const last = { start: target.start + target.text.length - lastText.length, text: lastText, range: null };
         return { target, first, last };
     });
-    await locate(context, scope, endpoints.flatMap(({ first, last }) => [first, last]), options, false, nativeProjection, xmlBaseline);
-    for (let start = 0; start < endpoints.length; start += READ_BATCH_SIZE) {
-      const unions = endpoints.slice(start, start + READ_BATCH_SIZE).map(({ target, first, last }) => {
+    await locate(context, scope, endpoints.flatMap(({ first, last }) => [first, last]), options, false, nativeProjection, xmlBaseline, state);
+    for (let start = 0; start < endpoints.length; start += XML_READ_BATCH_SIZE) {
+      const unions = endpoints.slice(start, start + XML_READ_BATCH_SIZE).map(({ target, first, last }) => {
           target.range = first.range.expandTo(last.range);
-          return { target, xml: queueRevisionRead(target.range, { paragraph: true }) };
+          const currentText = pristine && xmlBaseline === null ? queueCurrentTextRead(target.range) : null;
+          return { target, currentText, xml: currentText ? null : queueRevisionRead(target.range, { paragraph: true }) };
       });
       await syncLocationRead(context, 'combined prose target XML');
-      for (const { target, xml } of unions) {
-        const content = resolveRevisionRead(target.range, xml, { paragraph: true });
+      for (const { target, currentText, xml } of unions) {
+        if (currentText) {
+            if (typeof currentText.value !== 'string' || normalizeWordText(currentText.value) !== target.text) {
+                throw new RevisionSafetyError('Located text crosses a revision boundary. Generate a fresh proposal.');
+            }
+            continue;
+        }
+        const content = resolveRevisionRead(target.range, xml, { paragraph: true, includeFingerprint: false });
         if ((xml?.currentText && normalizeWordText(xml.currentText.value) !== target.text)
             || content.hasHiddenContent || (content.protectedStructure && !(options.nativeTargets && content.fieldOnlyProtection))
             || content.protectedSpans.some(({ start, end }) => end > start) || content.text !== target.text) {
@@ -517,7 +568,9 @@ async function resolveDuplicates(context, scope, duplicates, verified, options, 
                 ? nativeProjection.native.startsWith(native) && nativeProjection.offsets[native.length] === end
                 : native.length === end);
         } else {
-            const state = revisionTextState(xml.value, xmlBaseline === null ? options : { ...options, singleParagraphContent: true });
+            const state = revisionTextState(xml.value, xmlBaseline === null
+                ? { ...options, includeFingerprint: false }
+                : { ...options, singleParagraphContent: true, includeFingerprint: false });
             valid = xmlBaseline === null ? state.text.length === end
                 : state.paragraphCount === 1 && state.text === xmlBaseline.slice(0, end);
         }
@@ -553,6 +606,81 @@ function proseProofTargets(state) {
     return targets;
 }
 
+/** Validate baseline state and plan hunks without touching Word. */
+function preparePlanFromState(state, read, before, after, options) {
+    const readOptions = options.paragraph && options.nativeTargets ? { ...options, singleParagraphContent: true } : options;
+    const comparable = (text) => options.paragraph ? normalizeWordText(text) : normalizeRevisionText(text);
+    if (comparable(before) !== comparable(state.text)) {
+        throw new RevisionSafetyError('Current text differs from the proposal baseline. Generate a fresh proposal.');
+    }
+    if (read?.currentText && typeof read.currentText.value !== 'string') {
+        throw new RevisionSafetyError('Native current text is unreadable before writing. Draft a new proposal.');
+    }
+    const nativeProjection = read?.currentText && projectNativeText(state,
+        read.currentText.value, { trimEnd: !options.paragraph });
+    if (read?.currentText && !nativeProjection) recordNativeTextMismatch(read, state, { contextScope: options.contextScope });
+    const opaqueObjects = !!(read?.currentText && !nativeProjection && options.paragraph && state.paragraphCount === 1
+        && state.inlineFingerprint && state.protectedSpans.length && (!state.protectedStructure || state.fieldOnlyProtection));
+    const reviewedDeletion = readOptions.singleParagraphContent && !nativeProjection
+        && matchesReviewedDeletion(state, read?.currentText?.value);
+    if (read?.currentText && !nativeProjection && !opaqueObjects && !reviewedDeletion) {
+        throw new RevisionSafetyError(`Native text and XML disagree before writing (${textMismatchDetail(comparable(state.text), comparable(read.currentText.value))}). Draft a new proposal.`);
+    }
+    if (!state.hasRevisions && !options.nativeTargets && !state.protectedSpans.length) return null;
+    if (!state.fingerprint || (state.protectedStructure && !state.fieldOnlyProtection)) {
+        throw new RevisionSafetyError('Structural revisions or protected objects prevent this edit.');
+    }
+    const plannedState = { ...state, text: comparable(state.text) };
+    const expected = comparable(after);
+    const { hunks, targets } = planEdits(plannedState, expected, options.diffGranularity);
+    return {
+        readOptions,
+        state: plannedState,
+        currentText: read?.currentText?.value,
+        nativeProjection,
+        opaqueObjects,
+        reviewedDeletion,
+        pristine: isPristineState(plannedState),
+        hunks,
+        targets,
+    };
+}
+
+/** Queue reverse-order mutations for one located plan onto `context`. */
+function queuePlanMutations(range, hunks) {
+    let insertions = 0;
+    let deletions = 0;
+    let replacements = 0;
+    const insertedRanges = [];
+    for (const hunk of [...hunks].reverse()) {
+        if (hunk.start === hunk.end) {
+            const anchor = hunk.anchor?.range || range.getRange(hunk.location === Word.InsertLocation.before
+                ? Word.RangeLocation.start : Word.RangeLocation.end);
+            insertedRanges.push(anchor.insertText(hunk.text, hunk.location));
+            insertions++;
+        } else {
+            for (let i = hunk.writeRanges.length - 1; i >= 0; i--) {
+                const target = hunk.writeRanges[i];
+                if (i === 0 && hunk.text) { insertedRanges.push(target.insertText(hunk.text, Word.InsertLocation.replace)); replacements++; }
+                else { target.delete(); deletions++; }
+            }
+        }
+    }
+    return { insertions, deletions, replacements, insertedRanges };
+}
+
+function verificationOptionsFor(state, options) {
+    return options.paragraph && state.paragraphCount === 1 && state.inlineFingerprint
+        ? { ...options, verifiedInlineFingerprint: state.inlineFingerprint }
+        : options;
+}
+
+function logAppliedPlan(log, options, hunks, targets, counts) {
+    log(options.nativeTargets ? 'Verified edits against native text and positions.' : 'Verified edits against current revision text.', 'info');
+    log(`Native diff: ${options.diffGranularity || 'character'} granularity, ${hunks.length} hunk(s), `
+        + `${targets.length} search target(s), ${counts.insertions + counts.deletions + counts.replacements} mutation call(s).`, 'info');
+}
+
 /** Returns null for pristine legacy ranges; nativeTargets verifies pristine ranges too.
  * All errors here must bypass destructive fallbacks.
  * @param {Word.RequestContext} context @param {Word.Range} range
@@ -565,65 +693,97 @@ export async function tryRevisionDiff(context, range, before, after, log = () =>
         // nativeTargets + paragraph is used only for one proven paragraph's
         // Content, so a copied empty export paragraph is not a real boundary.
         const readOptions = options.paragraph && options.nativeTargets ? { ...options, singleParagraphContent: true } : options;
-        const read = queueRevisionRead(range, readOptions);
-        if (!read) return null;
-        await context.sync();
-        const state = resolveRevisionRead(range, read, readOptions);
-        // Paragraph reads preserve actual manual line breaks. Whole-range
-        // protocols normalize the native terminal paragraph boundary.
-        const comparable = (text) => options.paragraph
-            ? normalizeWordText(text) : normalizeRevisionText(text);
-        if (comparable(before) !== comparable(state.text)) {
-            throw new RevisionSafetyError('Current text differs from the proposal baseline. Generate a fresh proposal.');
-        }
-        if (read.currentText && typeof read.currentText.value !== 'string') {
-            throw new RevisionSafetyError('Native current text is unreadable before writing. Draft a new proposal.');
-        }
-        const nativeProjection = read.currentText && projectNativeText(state,
-            read.currentText.value, { trimEnd: !options.paragraph });
-        if (read.currentText && !nativeProjection) recordNativeTextMismatch(read, state, { contextScope: options.contextScope });
-        const opaqueObjects = !!(read.currentText && !nativeProjection && options.paragraph && state.paragraphCount === 1
-            && state.inlineFingerprint && state.protectedSpans.length && (!state.protectedStructure || state.fieldOnlyProtection));
-        const reviewedDeletion = readOptions.singleParagraphContent && !nativeProjection
-            && matchesReviewedDeletion(state, read.currentText?.value);
-        if (read.currentText && !nativeProjection && !opaqueObjects && !reviewedDeletion) {
-            throw new RevisionSafetyError(`Native text and XML disagree before writing (${textMismatchDetail(comparable(state.text), comparable(read.currentText.value))}). Draft a new proposal.`);
-        }
-        if (!state.hasRevisions && !options.nativeTargets && !state.protectedSpans.length) return null;
-        if (!state.fingerprint || (state.protectedStructure && !state.fieldOnlyProtection)) {
-            throw new RevisionSafetyError('Structural revisions or protected objects prevent this edit.');
-        }
-        state.text = comparable(state.text);
-        const expected = comparable(after);
-        const { hunks, targets } = planEdits(state, expected, options.diffGranularity);
-        if (!hunks.length) return { strategy: 'revision', insertions: 0, deletions: 0, replacements: 0 };
         const ownsTracking = options.trackChanges !== false;
+
+        // Fast path: reuse a single-use preflight plan created on the SAME
+        // Word.RequestContext, re-verifying the fresh baseline fingerprint
+        // before queuing any mutation.
+        const cached = !options.preflightOnly ? preflightPlanCache.get(range) : null;
+        if (cached && cached.context === context && cached.before === before && cached.after === after
+            && cached.diffGranularity === options.diffGranularity) {
+            preflightPlanCache.delete(range);
+            if (!cached.hunks.length) return { strategy: 'revision', insertions: 0, deletions: 0, replacements: 0, verified: true };
+            if (ownsTracking && !hostSupportsTrackedChanges()) throw new RevisionSafetyError('This Word host cannot enable tracked changes.');
+            if (ownsTracking || !cached.batchBaselineVerified) {
+                if (ownsTracking) context.document.load('changeTrackingMode');
+                const baseline = queueRevisionRead(range, readOptions);
+                await context.sync();
+                const baselineState = resolveRevisionRead(range, baseline, readOptions);
+                if (baselineState.fingerprint !== cached.state.fingerprint
+                    || (cached.currentText !== undefined && baseline?.currentText && baseline.currentText.value !== cached.currentText)) {
+                    throw new RevisionSafetyError('Revision state changed during location. Generate a fresh proposal.');
+                }
+            }
+            const previousMode = ownsTracking ? context.document.changeTrackingMode : null;
+            let counts;
+            try {
+                if (ownsTracking) {
+                    try {
+                        context.document.changeTrackingMode = Word.ChangeTrackingMode.trackAll;
+                        await context.sync();
+                    } catch (error) {
+                        throw new RevisionSafetyError(`Could not enable tracked changes (${error.message}); no text was written.`);
+                    }
+                }
+                mutationAttempted = true;
+                counts = queuePlanMutations(range, cached.hunks);
+                await context.sync();
+                await verifyMutationText(context, range, after, verificationOptionsFor(cached.state, options), counts.insertedRanges);
+            } finally {
+                if (ownsTracking) { context.document.changeTrackingMode = previousMode; await context.sync(); }
+            }
+            logAppliedPlan(log, options, cached.hunks, cached.targets, counts);
+            return { strategy: 'revision', insertions: counts.insertions, deletions: counts.deletions, replacements: counts.replacements, verified: true };
+        }
+
+        let state;
+        let read;
+        if (options.preloadedState) {
+            state = options.preloadedState;
+            read = options.preloadedRead || null;
+        } else {
+            read = queueRevisionRead(range, readOptions);
+            if (!read) return null;
+            await context.sync();
+            state = resolveRevisionRead(range, read, readOptions);
+        }
+        const plan = preparePlanFromState(state, read, before, after, options);
+        if (!plan) return null;
+        if (!plan.hunks.length) return { strategy: 'revision', insertions: 0, deletions: 0, replacements: 0, verified: true };
         if (ownsTracking && !hostSupportsTrackedChanges()) throw new RevisionSafetyError('This Word host cannot enable tracked changes.');
-        if (opaqueObjects) {
-            await locate(context, range, [...proseProofTargets(state), ...targets], options, true, null, state.text, state);
+        if (plan.opaqueObjects) {
+            await locate(context, range, [...proseProofTargets(plan.state), ...plan.targets], options, true, null, plan.state.text, plan.state);
             log('Verified all editable prose against native ranges and OOXML positions; native objects remain protected.', 'info');
-        } else if (reviewedDeletion) {
+        } else if (plan.reviewedDeletion) {
             // Shorter native prefixes can omit the extra deletion. Locate by
             // XML offsets and still require each target's native text and XML.
-            await locate(context, range, targets, options, true, null, state.text, state);
+            await locate(context, range, plan.targets, options, true, null, plan.state.text, plan.state);
             log('Verified edit positions against OOXML after Word included a tracked deletion in its reviewed text.', 'info');
-        } else await locate(context, range, targets, options, true, nativeProjection, null, state);
-        await prepareWriteRanges(context, hunks);
+        } else {
+            await locate(context, range, plan.targets, options, true, plan.nativeProjection, null, plan.state);
+        }
+        await prepareWriteRanges(context, plan.hunks, plan.pristine);
+        // A section preflight locates every revised paragraph before its first
+        // write without mutating anything. Cache the verified plan for the
+        // imminent write pass, which confirms the baseline before writing.
+        if (options.preflightOnly) {
+            preflightPlanCache.set(range, {
+                context, before, after, diffGranularity: options.diffGranularity,
+                readOptions: plan.readOptions, state: plan.state, currentText: plan.currentText,
+                pristine: plan.pristine, hunks: plan.hunks, targets: plan.targets,
+                opaqueObjects: plan.opaqueObjects, reviewedDeletion: plan.reviewedDeletion,
+                batchBaselineVerified: false,
+            });
+            return { strategy: 'revision', insertions: 0, deletions: 0, replacements: 0 };
+        }
         if (ownsTracking) context.document.load('changeTrackingMode');
         const baseline = queueRevisionRead(range, readOptions);
         await context.sync();
-        if (resolveRevisionRead(range, baseline, readOptions).fingerprint !== state.fingerprint) {
+        if (resolveRevisionRead(range, baseline, readOptions).fingerprint !== plan.state.fingerprint) {
             throw new RevisionSafetyError('Revision state changed during location. Generate a fresh proposal.');
         }
-        // A section can locate every revised paragraph before its first
-        // write. The write pass repeats location and baseline validation so
-        // this read-only check never becomes a stale permission to mutate.
-        if (options.preflightOnly) return { strategy: 'revision', insertions: 0, deletions: 0, replacements: 0 };
         const previousMode = ownsTracking ? context.document.changeTrackingMode : null;
-        let insertions = 0;
-        let deletions = 0;
-        let replacements = 0;
-        const insertedRanges = [];
+        let counts;
         try {
             if (ownsTracking) {
                 try {
@@ -633,35 +793,517 @@ export async function tryRevisionDiff(context, range, before, after, log = () =>
                     throw new RevisionSafetyError(`Could not enable tracked changes (${error.message}); no text was written.`);
                 }
             }
-            for (const hunk of [...hunks].reverse()) {
-                mutationAttempted = true;
-                if (hunk.start === hunk.end) {
-                    const anchor = hunk.anchor?.range || range.getRange(hunk.location === Word.InsertLocation.before
-                        ? Word.RangeLocation.start : Word.RangeLocation.end);
-                    insertedRanges.push(anchor.insertText(hunk.text, hunk.location));
-                    insertions++;
-                } else {
-                    for (let i = hunk.writeRanges.length - 1; i >= 0; i--) {
-                        const target = hunk.writeRanges[i];
-                        if (i === 0 && hunk.text) { insertedRanges.push(target.insertText(hunk.text, Word.InsertLocation.replace)); replacements++; }
-                        else { target.delete(); deletions++; }
-                    }
-                }
-            }
+            mutationAttempted = true;
+            counts = queuePlanMutations(range, plan.hunks);
             await context.sync();
             // Keep immutable-object evidence even when the initial native
             // stream projected exactly. Word may switch equation/field text
             // serialization after a tracked write; fresh XML must prove the
             // final prose and unchanged objects in either location strategy.
-            await verifyMutationText(context, range, after, options.paragraph && state.paragraphCount === 1 && state.inlineFingerprint
-                ? { ...options, verifiedInlineFingerprint: state.inlineFingerprint } : options, insertedRanges);
+            await verifyMutationText(context, range, after, verificationOptionsFor(plan.state, options), counts.insertedRanges);
         } finally {
             if (ownsTracking) { context.document.changeTrackingMode = previousMode; await context.sync(); }
         }
-        log(options.nativeTargets ? 'Verified edits against native text and positions.' : 'Verified edits against current revision text.', 'info');
-        log(`Native diff: ${options.diffGranularity || 'character'} granularity, ${hunks.length} hunk(s), `
-            + `${targets.length} search target(s), ${insertions + deletions + replacements} mutation call(s).`, 'info');
-        return { strategy: 'revision', insertions, deletions, replacements };
+        logAppliedPlan(log, options, plan.hunks, plan.targets, counts);
+        return { strategy: 'revision', insertions: counts.insertions, deletions: counts.deletions, replacements: counts.replacements, verified: true };
+    } catch (error) {
+        if (mutationAttempted) throw error instanceof MutationSafetyError ? error : new MutationSafetyError(error);
+        throw error instanceof RevisionSafetyError ? error
+            : new RevisionSafetyError(`Revision-safe application failed (${wordErrorDetail(error)}). Inspect Word before retrying.`);
+    }
+}
+
+/**
+ * Batched multi-paragraph preflight for a whole chunk: reuses already-read
+ * content states, batches `scope.search()` and candidate prefix/content reads
+ * across all paragraphs in the chunk, skips per-candidate OOXML exports on
+ * proven-pristine paragraphs, and caches verified single-use plans for the
+ * write pass.
+ *
+ * @param {Word.RequestContext} context
+ * @param {Array<{range: Word.Range, before: string, after: string, options: object, preloadedState?: object, preloadedRead?: object}>} items
+ * @param {function} [log]
+ */
+export async function preflightRevisionDiffBatch(context, items, log = () => {}) {
+    if (!items.length) return;
+    try {
+        await loadMutationVerifier();
+        // Phase 1: resolve any items without preloaded state in bounded batches.
+        const needRead = items.filter((item) => !item.preloadedState);
+        for (let start = 0; start < needRead.length; start += XML_READ_BATCH_SIZE) {
+            const batch = needRead.slice(start, start + XML_READ_BATCH_SIZE).map((item) => {
+                const readOptions = item.options.paragraph && item.options.nativeTargets
+                    ? { ...item.options, singleParagraphContent: true } : item.options;
+                return { item, readOptions, read: queueRevisionRead(item.range, readOptions) };
+            });
+            if (batch.some((entry) => entry.read)) await syncLocationRead(context, 'preflight paragraph baselines');
+            for (const { item, readOptions, read } of batch) {
+                if (!read) continue;
+                item.preloadedRead = read;
+                item.preloadedState = resolveRevisionRead(item.range, read, readOptions);
+            }
+        }
+
+        // Phase 2: pure-JS validation + edit planning across all paragraphs.
+        const active = [];
+        for (const item of items) {
+            if (!item.preloadedState) continue;
+            const plan = preparePlanFromState(item.preloadedState, item.preloadedRead, item.before, item.after, item.options);
+            if (!plan) continue;
+            if (!plan.hunks.length) {
+                preflightPlanCache.set(item.range, {
+                    context, before: item.before, after: item.after, diffGranularity: item.options.diffGranularity,
+                    readOptions: plan.readOptions, state: plan.state, currentText: plan.currentText,
+                    pristine: plan.pristine, hunks: [], targets: [],
+                    opaqueObjects: false, reviewedDeletion: false, batchBaselineVerified: false,
+                });
+                continue;
+            }
+            const locateTargets = plan.opaqueObjects ? [...proseProofTargets(plan.state), ...plan.targets] : plan.targets;
+            const xmlBaseline = (plan.opaqueObjects || plan.reviewedDeletion) ? plan.state.text : null;
+            const pristine = plan.pristine && xmlBaseline === null;
+            active.push({
+                item, plan, locateTargets, xmlBaseline, pristine,
+                nativeProjection: xmlBaseline === null ? plan.nativeProjection : null,
+                uniqueTargets: new Map(),
+                plannedContexts: new Map(),
+                contextSearches: new Map(),
+                directSearches: new Map(),
+                scopedSearches: new Map(),
+                candidates: [],
+                verified: new Map(),
+                duplicates: new Map(),
+                needed: new Set(locateTargets.map((target) => JSON.stringify([target.start, target.text]))),
+            });
+        }
+        if (!active.length) return;
+
+        // Phase 3: batched native searches across all paragraphs (bounded per sync),
+        // narrowing high-frequency targets with unique editable context windows
+        // first to avoid search candidate explosions.
+        const contextSearchQueue = [];
+        for (const entry of active) {
+            for (const target of entry.locateTargets) {
+                const key = JSON.stringify([target.start, target.text]);
+                if (!entry.uniqueTargets.has(key)) entry.uniqueTargets.set(key, target);
+            }
+            for (const [key, target] of entry.uniqueTargets) {
+                const ctx = buildUniqueSearchContext(entry.plan.state, target);
+                if (!ctx) continue;
+                entry.plannedContexts.set(key, ctx);
+                if (!entry.contextSearches.has(ctx.text)) {
+                    entry.contextSearches.set(ctx.text, null);
+                    contextSearchQueue.push({ entry, text: ctx.text });
+                }
+            }
+        }
+        for (let start = 0; start < contextSearchQueue.length; start += SEARCH_BATCH_SIZE) {
+            const batch = contextSearchQueue.slice(start, start + SEARCH_BATCH_SIZE);
+            for (const req of batch) {
+                const matches = req.entry.item.range.search(req.text, SEARCH_OPTIONS);
+                matches.load('items');
+                req.entry.contextSearches.set(req.text, matches);
+            }
+            await syncLocationRead(context, 'native context search results');
+        }
+
+        const searchQueue = [];
+        for (const entry of active) {
+            for (const [key, target] of entry.uniqueTargets) {
+                const ctx = entry.plannedContexts.get(key);
+                const ctxRanges = ctx ? entry.contextSearches.get(ctx.text)?.items : null;
+                if (ctx && ctxRanges && ctxRanges.length > 0 && ctxRanges.length <= CONTEXT_SEARCH_THRESHOLD * 2
+                    && ctxRanges.every((r) => typeof r.search === 'function')) {
+                    const pairKey = JSON.stringify([ctx.text, target.text]);
+                    let scoped = entry.scopedSearches.get(pairKey);
+                    if (!scoped) {
+                        scoped = { text: target.text, allowedStarts: new Set(), ctxRanges, matchGroups: [] };
+                        entry.scopedSearches.set(pairKey, scoped);
+                        for (const ctxRange of ctxRanges) {
+                            searchQueue.push({ kind: 'scoped', scope: ctxRange, text: target.text, targetEntry: scoped });
+                        }
+                    }
+                    scoped.allowedStarts.add(target.start);
+                } else {
+                    let direct = entry.directSearches.get(target.text);
+                    if (!direct) {
+                        direct = { text: target.text, allowedStarts: new Set(), matches: null };
+                        entry.directSearches.set(target.text, direct);
+                        searchQueue.push({ kind: 'direct', scope: entry.item.range, text: target.text, targetEntry: direct });
+                    }
+                    direct.allowedStarts.add(target.start);
+                }
+            }
+        }
+        for (let start = 0; start < searchQueue.length; start += SEARCH_BATCH_SIZE) {
+            const batch = searchQueue.slice(start, start + SEARCH_BATCH_SIZE);
+            for (const req of batch) {
+                const matches = req.scope.search(req.text, SEARCH_OPTIONS);
+                matches.load('items');
+                if (req.kind === 'direct') req.targetEntry.matches = matches;
+                else req.targetEntry.matchGroups.push(matches);
+            }
+            await syncLocationRead(context, 'native search results');
+        }
+
+        // Collect all search candidates across paragraphs.
+        const allCandidates = [];
+        for (const entry of active) {
+            for (const direct of entry.directSearches.values()) {
+                for (const range of direct.matches.items) {
+                    entry.candidates.push({ text: direct.text, range, allowedStarts: direct.allowedStarts });
+                    allCandidates.push({ entry, text: direct.text, range, allowedStarts: direct.allowedStarts });
+                }
+            }
+            for (const scoped of entry.scopedSearches.values()) {
+                for (const matches of scoped.matchGroups) {
+                    for (const range of matches.items) {
+                        entry.candidates.push({ text: scoped.text, range, allowedStarts: scoped.allowedStarts });
+                        allCandidates.push({ entry, text: scoped.text, range, allowedStarts: scoped.allowedStarts });
+                    }
+                }
+            }
+            if (entry.candidates.length > MAX_CANDIDATES) {
+                throw new RevisionSafetyError('Too many ambiguous revision matches. Use a smaller selection.');
+            }
+        }
+
+        // Phase 4: batched candidate prefix & content verification across all paragraphs.
+        const pendingXmlVerify = [];
+        for (let start = 0; start < allCandidates.length; start += READ_BATCH_SIZE) {
+            const batch = allCandidates.slice(start, start + READ_BATCH_SIZE).map((cand) => {
+                const scope = cand.entry.item.range;
+                const prefix = scope.getRange(Word.RangeLocation.start).expandTo(cand.range.getRange(Word.RangeLocation.start));
+                const currentPrefix = queueCurrentTextRead(prefix);
+                const currentContent = queueCurrentTextRead(cand.range);
+                return {
+                    ...cand, currentPrefix, currentContent, prefixRange: prefix,
+                    xml: currentContent ? null : queueRevisionRead(cand.range, { paragraph: true }),
+                    prefix: currentPrefix ? null : prefix.getOoxml(),
+                };
+            });
+            await syncLocationRead(context, 'current-view search ranges');
+
+            let needsXmlPrefix = false;
+            for (const cand of batch) {
+                if (cand.entry.xmlBaseline !== null) {
+                    if (cand.currentPrefix && typeof cand.currentPrefix.value !== 'string') {
+                        throw new RevisionSafetyError('The current-view revision prefix is unreadable. Generate a fresh proposal.');
+                    }
+                    if (cand.currentPrefix && normalizeWordText(cand.currentPrefix.value)) {
+                        cand.prefix = cand.prefixRange.getOoxml();
+                        needsXmlPrefix = true;
+                    }
+                }
+            }
+            if (needsXmlPrefix) {
+                await syncLocationRead(context, 'nonempty XML position prefixes');
+            }
+
+            for (const cand of batch) {
+                const { entry } = cand;
+                const { xmlBaseline, nativeProjection, needed, pristine } = entry;
+                const options = entry.item.options;
+                if (cand.currentPrefix && typeof cand.currentPrefix.value !== 'string') {
+                    throw new RevisionSafetyError('The current-view revision prefix is unreadable. Generate a fresh proposal.');
+                }
+                if (cand.currentContent && typeof cand.currentContent.value !== 'string') {
+                    throw new RevisionSafetyError('The current-view search target is unreadable. Generate a fresh proposal.');
+                }
+                if (xmlBaseline !== null && !cand.currentContent) {
+                    throw new RevisionSafetyError('Native prose verification is unavailable. No text was written.');
+                }
+                if (cand.currentContent && normalizeWordText(cand.currentContent.value) !== cand.text) continue;
+                const prefix = cand.currentPrefix && normalizeWordText(cand.currentPrefix.value);
+                if (prefix && endsInsideNativeField(prefix)) continue;
+                if (nativeProjection && prefix !== null && !nativeProjection.native.startsWith(prefix)) continue;
+                const prefixState = xmlBaseline !== null && cand.currentPrefix && !prefix
+                    ? { text: '', paragraphCount: 1 }
+                    : cand.currentPrefix && xmlBaseline === null ? null : revisionTextState(cand.prefix.value,
+                        xmlBaseline === null ? { ...options, includeFingerprint: false }
+                            : { ...options, singleParagraphContent: true, includeFingerprint: false });
+                if (xmlBaseline !== null && prefixState.paragraphCount !== 1) continue;
+                const prefixText = prefixState?.text;
+                if (xmlBaseline !== null && !xmlBaseline.startsWith(prefixText)) continue;
+                const offset = cand.currentPrefix && xmlBaseline === null
+                    ? nativeProjection ? nativeProjection.offsets[prefix.length] : prefix.length
+                    : prefixText.length;
+                if (!cand.allowedStarts.has(offset)) continue;
+                const key = JSON.stringify([offset, cand.text]);
+                if (!needed.has(key)) continue;
+                if (pristine && cand.currentContent) {
+                    if (entry.verified.has(key)) {
+                        entry.duplicates.set(key, [...(entry.duplicates.get(key) || [{ ...cand, range: entry.verified.get(key) }]), cand]);
+                    } else {
+                        entry.verified.set(key, cand.range);
+                    }
+                } else {
+                    pendingXmlVerify.push({ ...cand, key });
+                }
+            }
+        }
+
+        // Phase 5: bounded OOXML target verification for non-pristine paragraphs only.
+        for (let start = 0; start < pendingXmlVerify.length; start += XML_READ_BATCH_SIZE) {
+            const batch = pendingXmlVerify.slice(start, start + XML_READ_BATCH_SIZE);
+            let queued = false;
+            for (const cand of batch) {
+                if (!cand.xml) {
+                    cand.xml = queueRevisionRead(cand.range, { paragraph: true });
+                    queued = true;
+                }
+            }
+            if (queued) await syncLocationRead(context, 'verified prose target XML');
+            for (const cand of batch) {
+                const { entry } = cand;
+                const options = entry.item.options;
+                const content = resolveRevisionRead(cand.range, cand.xml, { paragraph: true, includeFingerprint: false });
+                if (content.hasHiddenContent || (content.protectedStructure && !(options.nativeTargets && content.fieldOnlyProtection))
+                    || content.protectedSpans.some(({ start: s, end: e }) => e > s) || content.text !== cand.text) continue;
+                if (entry.verified.has(cand.key)) {
+                    entry.duplicates.set(cand.key, [...(entry.duplicates.get(cand.key) || [{ ...cand, range: entry.verified.get(cand.key) }]), cand]);
+                } else {
+                    entry.verified.set(cand.key, cand.range);
+                }
+            }
+        }
+
+        // Phase 6: resolve rare duplicates / greedy self-overlapping targets.
+        for (const entry of active) {
+            const { item, locateTargets, verified, duplicates, nativeProjection, xmlBaseline, pristine } = entry;
+            if (duplicates.size) {
+                await resolveDuplicates(context, item.range, duplicates, verified, item.options, nativeProjection, xmlBaseline);
+            }
+            for (const target of locateTargets) {
+                target.range = verified.get(JSON.stringify([target.start, target.text]));
+            }
+            const missing = locateTargets.filter((target) => !target.range);
+            if (missing.length) {
+                const endpoints = missing.map((target) => {
+                    const scalars = Array.from(target.text);
+                    const first = { start: target.start, text: scalars[0], range: null };
+                    const lastText = scalars[scalars.length - 1];
+                    const last = { start: target.start + target.text.length - lastText.length, text: lastText, range: null };
+                    return { target, first, last };
+                });
+                await locate(context, item.range, endpoints.flatMap(({ first, last }) => [first, last]),
+                    item.options, false, nativeProjection, xmlBaseline, entry.plan.state);
+                for (let start = 0; start < endpoints.length; start += XML_READ_BATCH_SIZE) {
+                    const unions = endpoints.slice(start, start + XML_READ_BATCH_SIZE).map(({ target, first, last }) => {
+                        target.range = first.range.expandTo(last.range);
+                        const currentText = pristine ? queueCurrentTextRead(target.range) : null;
+                        return { target, currentText, xml: currentText ? null : queueRevisionRead(target.range, { paragraph: true }) };
+                    });
+                    await syncLocationRead(context, 'combined prose target XML');
+                    for (const { target, currentText, xml } of unions) {
+                        if (currentText) {
+                            if (typeof currentText.value !== 'string' || normalizeWordText(currentText.value) !== target.text) {
+                                throw new RevisionSafetyError('Located text crosses a revision boundary. Generate a fresh proposal.');
+                            }
+                            continue;
+                        }
+                        const content = resolveRevisionRead(target.range, xml, { paragraph: true, includeFingerprint: false });
+                        if ((xml?.currentText && normalizeWordText(xml.currentText.value) !== target.text)
+                            || content.hasHiddenContent || (content.protectedStructure && !(item.options.nativeTargets && content.fieldOnlyProtection))
+                            || content.protectedSpans.some(({ start: s, end: e }) => e > s) || content.text !== target.text) {
+                            throw new RevisionSafetyError('Located text crosses a revision boundary. Generate a fresh proposal.');
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 7: batched combined-range verification (>200 char hunks).
+        const combinedAll = [];
+        for (const entry of active) {
+            for (const hunk of entry.plan.hunks) {
+                const groups = hunk.targetGroups.length ? hunk.targetGroups : hunk.targets.map((target) => [target]);
+                hunk.writeRanges = groups.map((group) => {
+                    if (group.length === 1) return group[0].range;
+                    const range = group[0].range.expandTo(group.at(-1).range);
+                    combinedAll.push({ range, text: group.map((target) => target.text).join(''), pristine: entry.pristine });
+                    return range;
+                });
+            }
+        }
+        for (let start = 0; start < combinedAll.length; start += XML_READ_BATCH_SIZE) {
+            const batch = combinedAll.slice(start, start + XML_READ_BATCH_SIZE).map((target) => {
+                const currentText = target.pristine ? queueCurrentTextRead(target.range) : null;
+                return { ...target, currentText, read: currentText ? null : queueRevisionRead(target.range, { paragraph: true }) };
+            });
+            await syncLocationRead(context, 'combined mutation ranges');
+            for (const { range, text, currentText, read } of batch) {
+                if (currentText) {
+                    if (typeof currentText.value !== 'string' || normalizeWordText(currentText.value) !== text) {
+                        throw new RevisionSafetyError('Combined mutation range crosses hidden or protected content. No text was written.');
+                    }
+                    continue;
+                }
+                if (!read) throw new RevisionSafetyError('Combined mutation range cannot be verified. No text was written.');
+                const state = resolveRevisionRead(range, read, { paragraph: true, includeFingerprint: false });
+                if ((read.currentText && normalizeWordText(read.currentText.value) !== text)
+                    || state.text !== text || state.hasHiddenContent || state.protectedStructure || state.protectedSpans.length) {
+                    throw new RevisionSafetyError('Combined mutation range crosses hidden or protected content. No text was written.');
+                }
+            }
+        }
+
+        // Phase 8: log special modes and cache verified single-use plans.
+        for (const entry of active) {
+            const { item, plan } = entry;
+            if (plan.opaqueObjects) {
+                log('Verified all editable prose against native ranges and OOXML positions; native objects remain protected.', 'info');
+            } else if (plan.reviewedDeletion) {
+                log('Verified edit positions against OOXML after Word included a tracked deletion in its reviewed text.', 'info');
+            }
+            preflightPlanCache.set(item.range, {
+                context, before: item.before, after: item.after, diffGranularity: item.options.diffGranularity,
+                readOptions: plan.readOptions, state: plan.state, currentText: plan.currentText,
+                pristine: plan.pristine, hunks: plan.hunks, targets: plan.targets,
+                opaqueObjects: plan.opaqueObjects, reviewedDeletion: plan.reviewedDeletion,
+                batchBaselineVerified: false,
+            });
+        }
+    } catch (error) {
+        throw error instanceof RevisionSafetyError ? error
+            : new RevisionSafetyError(`Revision-safe application failed (${wordErrorDetail(error)}). Inspect Word before retrying.`);
+    }
+}
+
+/**
+ * Inspects a cached preflight plan for `(context, range)` without consuming it.
+ * Used by the reassembler to group contiguous verified paragraphs into bounded
+ * write batches.
+ */
+export function peekCachedPreflightPlan(context, range, before, after, diffGranularity) {
+    const cached = preflightPlanCache.get(range);
+    if (!cached || cached.context !== context || cached.before !== before || cached.after !== after
+        || cached.diffGranularity !== diffGranularity) return null;
+    return cached;
+}
+
+/**
+ * Confirms the baseline fingerprints of all cached plans in bounded batches
+ * right before entering the write loop. When `requireFullXml` is false and a
+ * paragraph is pristine with WordApi 1.4 `getReviewedText`, verifies its
+ * current text; when true, verifies full OOXML fingerprint too.
+ */
+export async function confirmPreflightBaselines(context, ranges, { requireFullXml = true } = {}) {
+    const entries = ranges.map((range) => ({ range, cached: preflightPlanCache.get(range) }))
+        .filter(({ cached }) => cached && cached.context === context && cached.hunks.length > 0);
+    for (let start = 0; start < entries.length; start += XML_READ_BATCH_SIZE) {
+        const batch = entries.slice(start, start + XML_READ_BATCH_SIZE).map(({ range, cached }) => {
+            if (!requireFullXml && cached.pristine && cached.currentText !== undefined) {
+                const currentText = queueCurrentTextRead(range);
+                if (currentText) return { range, cached, currentText, read: null };
+            }
+            return { range, cached, currentText: null, read: queueRevisionRead(range, cached.readOptions) };
+        });
+        await syncLocationRead(context, 'pre-write revision baselines');
+        for (const { range, cached, currentText, read } of batch) {
+            if (currentText) {
+                if (typeof currentText.value !== 'string' || currentText.value !== cached.currentText) {
+                    throw new RevisionSafetyError('Revision state changed during location. Generate a fresh proposal.');
+                }
+                cached.batchBaselineVerified = true;
+                continue;
+            }
+            const state = resolveRevisionRead(range, read, cached.readOptions);
+            if (state.fingerprint !== cached.state.fingerprint
+                || (cached.currentText !== undefined && read?.currentText && read.currentText.value !== cached.currentText)) {
+                throw new RevisionSafetyError('Revision state changed during location. Generate a fresh proposal.');
+            }
+            cached.batchBaselineVerified = true;
+        }
+    }
+}
+
+/**
+ * Applies a bounded batch of preflighted paragraphs (already in reverse
+ * document order) in ONE mutation `context.sync()` followed by ONE batched
+ * `verifyMutationTextBatch()` read-back. Caller owns tracking mode.
+ *
+ * @param {Word.RequestContext} context
+ * @param {Array<{range: Word.Range, before: string, after: string, options: object}>} batchItems
+ * @param {function} [log]
+ * @returns {Promise<Array<{strategy: string, insertions: number, deletions: number, replacements: number, verified: boolean}>>}
+ */
+export async function applyRevisionDiffBatch(context, batchItems, log = () => {}) {
+    if (!batchItems.length) return [];
+    let mutationAttempted = false;
+    try {
+        await loadMutationVerifier();
+        const plans = batchItems.map((item) => {
+            const cached = preflightPlanCache.get(item.range);
+            if (!cached || cached.context !== context || cached.before !== item.before || cached.after !== item.after
+                || cached.diffGranularity !== item.options.diffGranularity) {
+                throw new RevisionSafetyError('Missing verified preflight plan for batched write.');
+            }
+            preflightPlanCache.delete(item.range);
+            return { item, cached };
+        });
+
+        // Verify any unconfirmed baselines in one batched sync before mutating.
+        const unconfirmed = plans.filter(({ cached }) => cached.hunks.length > 0 && !cached.batchBaselineVerified);
+        if (unconfirmed.length) {
+            const reads = unconfirmed.map(({ item, cached }) => {
+                if (cached.pristine && cached.currentText !== undefined) {
+                    const currentText = queueCurrentTextRead(item.range);
+                    if (currentText) return { item, cached, currentText, read: null };
+                }
+                return { item, cached, currentText: null, read: queueRevisionRead(item.range, cached.readOptions) };
+            });
+            await syncLocationRead(context, 'pre-write revision baselines');
+            for (const { item, cached, currentText, read } of reads) {
+                if (currentText) {
+                    if (typeof currentText.value !== 'string' || currentText.value !== cached.currentText) {
+                        throw new RevisionSafetyError('Revision state changed during location. Generate a fresh proposal.');
+                    }
+                    continue;
+                }
+                const state = resolveRevisionRead(item.range, read, cached.readOptions);
+                if (state.fingerprint !== cached.state.fingerprint
+                    || (cached.currentText !== undefined && read?.currentText && read.currentText.value !== cached.currentText)) {
+                    throw new RevisionSafetyError('Revision state changed during location. Generate a fresh proposal.');
+                }
+            }
+        }
+
+        const results = [];
+        const verifyEntries = [];
+        for (const { item, cached } of plans) {
+            if (!cached.hunks.length) {
+                results.push({ strategy: 'revision', insertions: 0, deletions: 0, replacements: 0, verified: true });
+                continue;
+            }
+            mutationAttempted = true;
+            const counts = queuePlanMutations(item.range, cached.hunks);
+            results.push({
+                strategy: 'revision',
+                insertions: counts.insertions,
+                deletions: counts.deletions,
+                replacements: counts.replacements,
+                verified: true,
+            });
+            verifyEntries.push({
+                range: item.range,
+                expected: item.after,
+                options: verificationOptionsFor(cached.state, item.options),
+                insertedRanges: counts.insertedRanges,
+                item,
+                cached,
+                counts,
+            });
+        }
+
+        if (verifyEntries.length) {
+            await context.sync();
+            await verifyMutationTextBatch(context, verifyEntries);
+            for (const { item, cached, counts } of verifyEntries) {
+                logAppliedPlan(log, item.options, cached.hunks, cached.targets, counts);
+            }
+        }
+        return results;
     } catch (error) {
         if (mutationAttempted) throw error instanceof MutationSafetyError ? error : new MutationSafetyError(error);
         throw error instanceof RevisionSafetyError ? error

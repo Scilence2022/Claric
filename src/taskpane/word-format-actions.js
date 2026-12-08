@@ -50,6 +50,8 @@ function _documentFormatRange(context) {
     return range;
 }
 
+const FORMAT_BATCH_SIZE = 24;
+
 /** Native scope containment and XML evidence are required before deletion. */
 async function _collectFormatEmptyParagraphs(context, scopeRange, signal, log) {
     const paragraphs = scopeRange.paragraphs;
@@ -60,41 +62,60 @@ async function _collectFormatEmptyParagraphs(context, scopeRange, signal, log) {
     const indexes = [];
     const reasons = {};
     const preserve = (reason) => { reasons[reason] = (reasons[reason] || 0) + 1; };
-    let candidates = 0;
     let unverifiable = 0;
+    const candidateIndices = [];
     for (let index = 0; index < paragraphs.items.length; index++) {
-        const paragraph = paragraphs.items[index];
-        if ((paragraph.text || '').trim()) continue;
-        candidates++;
+        if (!(paragraphs.items[index].text || '').trim()) candidateIndices.push(index);
+    }
+    const candidates = candidateIndices.length;
+
+    async function inspectBatch(start, end) {
         checkOperationSignal(signal);
+        const slice = candidateIndices.slice(start, end);
         try {
-            const range = paragraph.getRange('Whole');
-            const relation = range.compareLocationWith(scopeRange);
-            const finalRelation = range.compareLocationWith(lastRange);
-            const table = paragraph.parentTableOrNullObject;
-            table.load('isNullObject');
-            // Paragraph XML identifies one native paragraph. A Whole RANGE
-            // export may include additional block/container serialization.
-            const xml = typeof paragraph.getOoxml === 'function' ? paragraph.getOoxml() : range.getOoxml();
+            const pending = slice.map((index) => {
+                const paragraph = paragraphs.items[index];
+                const range = paragraph.getRange('Whole');
+                const relation = range.compareLocationWith(scopeRange);
+                const finalRelation = range.compareLocationWith(lastRange);
+                const table = paragraph.parentTableOrNullObject;
+                table.load('isNullObject');
+                // Paragraph XML identifies one native paragraph. A Whole RANGE
+                // export may include additional block/container serialization.
+                const xml = typeof paragraph.getOoxml === 'function' ? paragraph.getOoxml() : range.getOoxml();
+                return { index, relation, finalRelation, table, xml };
+            });
             await context.sync();
             checkOperationSignal(signal);
-            if (!['Inside', 'InsideStart', 'InsideEnd', 'Equal'].includes(relation.value)) {
-                preserve('outside captured scope or partial paragraph');
-            } else if (finalRelation.value === 'Equal') {
-                preserve('final document paragraph');
-            } else if (table.isNullObject !== true) {
-                preserve('table cell');
-            } else {
-                const evidence = inspectEmptyParagraphXml(xml.value);
-                if (evidence.deletable) indexes.push(index);
-                else preserve(`${evidence.reason}${evidence.element ? ` (${evidence.element})` : ''}`);
+            for (const { index, relation, finalRelation, table, xml } of pending) {
+                if (!['Inside', 'InsideStart', 'InsideEnd', 'Equal'].includes(relation.value)) {
+                    preserve('outside captured scope or partial paragraph');
+                } else if (finalRelation.value === 'Equal') {
+                    preserve('final document paragraph');
+                } else if (table.isNullObject !== true) {
+                    preserve('table cell');
+                } else {
+                    const evidence = inspectEmptyParagraphXml(xml.value);
+                    if (evidence.deletable) indexes.push(index);
+                    else preserve(`${evidence.reason}${evidence.element ? ` (${evidence.element})` : ''}`);
+                }
             }
         } catch (error) {
             if (error.name === 'AbortError') throw error;
+            if (end - start > 1) {
+                const mid = start + Math.floor((end - start) / 2);
+                await inspectBatch(start, mid);
+                await inspectBatch(mid, end);
+                return;
+            }
             unverifiable++;
             preserve('Word read failure');
-            log(`Empty paragraph ${index + 1} could not be verified and will be preserved: ${error.message}`, 'warning');
+            log(`Empty paragraph ${slice[0] + 1} could not be verified and will be preserved: ${error.message}`, 'warning');
         }
+    }
+
+    for (let start = 0; start < candidateIndices.length; start += FORMAT_BATCH_SIZE) {
+        await inspectBatch(start, Math.min(start + FORMAT_BATCH_SIZE, candidateIndices.length));
     }
     return { paragraphs, indexes, summary: { candidates, verified: indexes.length,
         preserved: candidates - indexes.length, unverifiable, reasons } };
@@ -351,32 +372,56 @@ export async function applyFormatProposal(deps, proposal, { signal } = {}) {
                         for (const range of paragraphRanges) targets.push(...await _resolveFormatTargets(context, range, op));
                     } else targets = paragraphRanges;
                 } else targets = await _resolveFormatTargets(context, scopeRange, op);
-                for (const target of targets) {
-                    checkOperationSignal(signal);
-                    let paragraphs;
-                    if (op.paragraph) {
-                        paragraphs = target.paragraphs;
+                if (op.paragraph && _hasListOps(op.paragraph)) {
+                    for (const target of targets) {
+                        checkOperationSignal(signal);
+                        const paragraphs = target.paragraphs;
                         paragraphs.load('items');
                         await context.sync();
                         checkOperationSignal(signal);
-                    }
-                    anchor.attempted = true;
-                    if (op.font) _applyFontOps(target.font, op.font, log);
-                    if (paragraphs) {
+                        anchor.attempted = true;
+                        if (op.font) _applyFontOps(target.font, op.font, log);
                         for (const paragraph of paragraphs.items) _applyParagraphOps(paragraph, op.paragraph, log);
-                        if (_hasListOps(op.paragraph)) await _applyListOps(context, paragraphs.items, op.paragraph, log);
+                        await _applyListOps(context, paragraphs.items, op.paragraph, log);
+                        await context.sync();
+                        appliedRanges++;
                     }
-                    await context.sync();
-                    appliedRanges++;
+                } else {
+                    for (let start = 0; start < targets.length; start += FORMAT_BATCH_SIZE) {
+                        checkOperationSignal(signal);
+                        const batch = targets.slice(start, start + FORMAT_BATCH_SIZE);
+                        const loadedParagraphs = op.paragraph ? batch.map((target) => {
+                            const paragraphs = target.paragraphs;
+                            paragraphs.load('items');
+                            return paragraphs;
+                        }) : null;
+                        if (loadedParagraphs) {
+                            await context.sync();
+                            checkOperationSignal(signal);
+                        }
+                        for (let i = 0; i < batch.length; i++) {
+                            anchor.attempted = true;
+                            if (op.font) _applyFontOps(batch[i].font, op.font, log);
+                            if (loadedParagraphs) {
+                                for (const paragraph of loadedParagraphs[i].items) _applyParagraphOps(paragraph, op.paragraph, log);
+                            }
+                        }
+                        await context.sync();
+                        appliedRanges += batch.length;
+                    }
                 }
             }
             if (cleanupTargets) {
-                for (const index of [...cleanupTargets.indexes].reverse()) {
+                const reverseIndexes = [...cleanupTargets.indexes].reverse();
+                for (let start = 0; start < reverseIndexes.length; start += FORMAT_BATCH_SIZE) {
                     checkOperationSignal(signal);
-                    anchor.attempted = true;
-                    cleanupTargets.paragraphs.items[index].delete();
+                    const batch = reverseIndexes.slice(start, start + FORMAT_BATCH_SIZE);
+                    for (const index of batch) {
+                        anchor.attempted = true;
+                        cleanupTargets.paragraphs.items[index].delete();
+                    }
                     await context.sync();
-                    deletedParagraphs++;
+                    deletedParagraphs += batch.length;
                 }
                 log(`Deleted ${deletedParagraphs} verified empty paragraph(s) in ${proposal.scope} scope.`, 'success');
             }

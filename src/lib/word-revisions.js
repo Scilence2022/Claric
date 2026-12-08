@@ -1,6 +1,6 @@
 /** Current text and revision boundaries, without accepting/rejecting Word revisions. */
 import { documentPartRoot, symbolText } from './ooxml-text.js';
-import { rangeStructureFingerprint } from './ooxml-fingerprint.js';
+import { rangeStructureFingerprintFromRoot, inlineElementFingerprint } from './ooxml-fingerprint.js';
 import { MATH_NS, mathTextState } from './ooxml-math.js';
 
 const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
@@ -139,8 +139,8 @@ export function wordErrorDetail(error) {
 }
 
 /** Visible islands never span an insertion boundary or an earlier deletion. */
-export function revisionTextState(ooxml, { paragraph = false, currentText = null, paragraphText = null, singleParagraphContent = false } = {}) {
-    const root = documentPartRoot(ooxml);
+export function revisionTextState(ooxml, { paragraph = false, currentText = null, paragraphText = null, singleParagraphContent = false, includeFingerprint = true } = {}) {
+    const root = documentPartRoot(ooxml, { sliceParts: true, includeRelsIfHyperlink: true });
     if (!root) throw new RevisionSafetyError('Word revision XML is unreadable. Generate a fresh proposal.');
     let body = root.getElementsByTagNameNS(W, 'body')[0] || root;
     // Word can export a whole generated TOC when asked for one of its
@@ -155,7 +155,7 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
             .some((style) => /^TOC[1-9]$/i.test(style.getAttributeNS(W, 'val') || '')));
         if (toc || tocEntries.length > 1) {
             if (entries.length > 1) {
-                const states = entries.map((entry) => revisionTextState(new XMLSerializer().serializeToString(entry)));
+                const states = entries.map((entry) => revisionTextState(new XMLSerializer().serializeToString(entry), { includeFingerprint: false }));
                 let matches = entries.filter((_entry, i) => typeof currentText === 'string'
                     && projectNativeText(states[i], currentText));
                 // Reviewed text can expand to the entire TOC too. Paragraph.text
@@ -176,7 +176,7 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
                             hasRevisions: states.some((state) => state.hasRevisions), hasHiddenContent: true,
                             protectedStructure: true, fieldOnlyProtection: false,
                             protectedSpans: [{ start: 0, end: text.length }],
-                            fingerprint: JSON.stringify([rangeStructureFingerprint(ooxml), text]) };
+                            fingerprint: includeFingerprint ? JSON.stringify([rangeStructureFingerprintFromRoot(root), text]) : null };
                     }
                     throw new RevisionSafetyError('Cannot isolate one native paragraph from the exported table of contents. Read a smaller selection.');
                 }
@@ -191,7 +191,7 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
         const paragraphs = Array.from(body.children).filter((node) => node.namespaceURI === W && node.localName === 'p');
         if (paragraphs.length === 2 && (emptyExportParagraph(paragraphs[1], singleParagraphContent)
             || (typeof currentText === 'string' && emptyExportParagraph(paragraphs[1], true)
-                && projectNativeText(revisionTextState(new XMLSerializer().serializeToString(paragraphs[0])),
+                && projectNativeText(revisionTextState(new XMLSerializer().serializeToString(paragraphs[0]), { includeFingerprint: false }),
                     currentText)))) body = paragraphs[0];
     }
     const elements = [body, ...Array.from(body.getElementsByTagName('*'))];
@@ -211,19 +211,20 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
     const fields = [];
     const linkedTargets = [];
     const inlineObjects = [];
-    const rememberInline = (element) => inlineObjects.push(rangeStructureFingerprint(
-        `<w:p xmlns:w="${W}">${new XMLSerializer().serializeToString(element)}</w:p>`));
+    const rememberInline = (element) => inlineObjects.push(inlineElementFingerprint(element));
     // Word's reviewed text may serialize a w:hyperlink as a HYPERLINK field.
     // Resolve only this document's relationship part, never a guessed URL or
     // a same-ID relationship belonging to an image/header/other part.
-    const packageNS = 'http://schemas.microsoft.com/office/2006/xmlPackage';
-    const relationshipNS = 'http://schemas.openxmlformats.org/package/2006/relationships';
     const links = new Map();
-    const relationshipPart = Array.from(root.ownerDocument.getElementsByTagNameNS(packageNS, 'part'))
-        .find((part) => part.getAttributeNS(packageNS, 'name') === '/word/_rels/document.xml.rels');
-    for (const relation of Array.from(relationshipPart?.getElementsByTagNameNS(relationshipNS, 'Relationship') || [])) {
-        if (relation.getAttribute('Type')?.endsWith('/hyperlink') && relation.getAttribute('TargetMode') === 'External') {
-            links.set(relation.getAttribute('Id'), relation.getAttribute('Target'));
+    if (body.getElementsByTagNameNS(W, 'hyperlink').length > 0) {
+        const packageNS = 'http://schemas.microsoft.com/office/2006/xmlPackage';
+        const relationshipNS = 'http://schemas.openxmlformats.org/package/2006/relationships';
+        const relationshipPart = Array.from(root.ownerDocument.getElementsByTagNameNS(packageNS, 'part'))
+            .find((part) => part.getAttributeNS(packageNS, 'name') === '/word/_rels/document.xml.rels');
+        for (const relation of Array.from(relationshipPart?.getElementsByTagNameNS(relationshipNS, 'Relationship') || [])) {
+            if (relation.getAttribute('Type')?.endsWith('/hyperlink') && relation.getAttribute('TargetMode') === 'External') {
+                links.set(relation.getAttribute('Id'), relation.getAttribute('Target'));
+            }
         }
     }
     let boundary = true;
@@ -363,8 +364,7 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
     const tocStyle = scopeParagraph && Array.from(scopeParagraph.getElementsByTagNameNS(W, 'pStyle'))
         .some((style) => /^TOC[1-9]$/i.test(style.getAttributeNS(W, 'val') || ''));
     if (tocStyle) protectedSpans.push({ start: 0, end: text.length });
-    const structure = rangeStructureFingerprint(body.localName === 'p' && body !== root
-        ? new XMLSerializer().serializeToString(body) : ooxml);
+    const structure = includeFingerprint ? rangeStructureFingerprintFromRoot(body) : null;
     return { text, segments, nativeTokens, hasRevisions, hasHiddenContent, protectedStructure, paragraphCount,
         inlineFingerprint: inlineObjects.length ? JSON.stringify([inlineObjects, linkedTargets]) : null,
         reviewedDeletions: paragraph && paragraphCount === 1 && scopeParagraph && !protectedStructure && !protectedSpans.length
@@ -418,6 +418,14 @@ export async function loadMutationVerifier() {
 /** All callers share the same verifier, including paragraph replacement fallbacks. */
 export async function verifyMutationText(...args) {
     return (await loadMutationVerifier())(...args);
+}
+
+/** Batched read-back verifier for multi-paragraph writes.
+ * @param {Word.RequestContext} context
+ * @param {Array<{range: Word.Range, expected: string, options?: object, insertedRanges?: Word.Range[]}>} items
+ */
+export async function verifyMutationTextBatch(context, items) {
+    return (await import(/* webpackChunkName: "word-mutation-verification" */ './word-mutation-verification.js')).verifyMutationTextBatch(context, items);
 }
 
 /**

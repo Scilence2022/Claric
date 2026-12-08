@@ -17,7 +17,7 @@ const OBJECT_MARKUP = new Set(['drawing', 'pict', 'object', 'txbxContent']);
 const NON_BODY_TARGETS = /标题|题注|表格|图表|图片|目录|参考文献|页眉|页脚|\b(?:headings?|titles?|captions?|tables?|images?|figures?|footnotes?|headers?|footers?|bibliograph(?:y|ies))\b/i;
 
 function singleParagraph(ooxml, singleParagraphContent) {
-    const root = documentPartRoot(ooxml);
+    const root = documentPartRoot(ooxml, { sliceParts: true });
     if (!root) return null;
     const paragraphs = root.namespaceURI === W_NS && root.localName === 'p'
         ? [root] : Array.from(root.getElementsByTagNameNS(W_NS, 'p'));

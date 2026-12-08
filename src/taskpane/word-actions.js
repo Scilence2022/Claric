@@ -32,24 +32,21 @@ import { supportsTrackedRowOps } from '../lib/platform.js';
 import { fireCommentRequest } from '../lib/comment-request.js';
 import { extractAllComments, extractDocumentStructured, estimateTokenCount, extractTrackedChanges, extractCommentsOnRange } from '../lib/comment-extractor.js';
 import { formatSelectionWithComments } from '../lib/selection-with-comments.js';
-import { queueRevisionRead, resolveRevisionRead, RevisionSafetyError, wordErrorDetail } from '../lib/word-revisions.js';
+import { queueRevisionRead, resolveRevisionRead, RevisionSafetyError, wordErrorDetail, hostSupportsTrackedChanges } from '../lib/word-revisions.js';
 import { resolveTaskScope } from '../lib/task-scope.js';
 import { formatTableMarkdown, formatMixedContext, formatCursorContext, formatSelectionParagraphContext } from '../lib/selection-context.js';
-import { createSummaryDocument, buildSummaryHtml } from '../lib/document-generator.js';
 import {
     parseDelimitedResponse,
     buildFallbackClassificationPrompt,
     restoreProtocolMarkers,
 } from '../lib/response-parser.js';
 import { parseDocument } from '../lib/document-parser.js';
-import { chunkDocument } from '../lib/document-chunker.js';
 import { bookmarkChunkRanges, applyChunkResults, cleanupBookmarks, readChunkSnapshot, _alignParagraphs, _normalizeLineEndings } from '../lib/reassembler.js';
 import {
     buildIllustrationPrompt, buildImagePrompt, parseIllustration, sanitizeSvg,
     ensureSvgDimensions, svgDimensions, illustrationPositionFromInstruction,
     illustrationPositionLabel, illustrationRenderer,
 } from '../lib/illustration.js';
-import { generateImage } from '../lib/image-client.js';
 import { imageIdentityKey } from '../lib/image-identity.js';
 import { attachSvgSource, svgSourceIdFromPicture } from './svg-source-store.js';
 import { captureWordViewForQuestion, WORD_VIEW_REJECTED_NOTE } from './word-screen-capture.js';
@@ -57,7 +54,7 @@ import { getActiveBackendConfig, getActiveImageConfig } from './app-state.js';
 import { sendMessages } from '../lib/llm-client.js';
 import { withConversationHistory } from '../lib/conversation-history.js';
 import { enumValue as _enumValue, applyFontOps as _applyFontOps } from './word-format-helpers.js';
-import { loadTaskPlanner, loadFormatActions, loadPageLayoutActions, loadHeaderFooterActions, loadFileQuestion, loadEditScope, loadChunkProcessor, loadTableCreation, loadTablePatch } from './task-module-loader.js';
+import { loadTaskPlanner, loadFormatActions, loadPageLayoutActions, loadHeaderFooterActions, loadFileQuestion, loadEditScope, loadChunkProcessor, loadDocumentChunker, loadTableCreation, loadTablePatch, loadImageClient, loadDocumentGenerator } from './task-module-loader.js';
 import { validateWhitespaceCleanup, hasRedundantSpaceCandidates } from '../lib/whitespace-cleanup.js';
 import { withWritingSettings } from '../lib/document-writing-settings.js';
 import { preserveNonBreakingSpaces, requestsNbspChange } from '../lib/nbsp-preservation.js';
@@ -939,7 +936,7 @@ export async function readSelectionContent() {
             endCell.load('isNullObject,rowIndex,cellIndex');
 
             await context.sync();
-            text = resolveRevisionRead(selection, revisionRead).text;
+            text = resolveRevisionRead(selection, revisionRead, { includeFingerprint: false }).text;
             storyType = story?.type;
 
             const items = pictures.items || [];
@@ -1017,20 +1014,95 @@ export async function readSelectionContent() {
  * @param {number} [opts.debounceMs=200] - Trailing debounce for change events
  * @returns {function()} Unsubscribe function
  */
-export function watchSelection(callback, { debounceMs = 200 } = {}) {
+let _selectionWatchPauseDepth = 0;
+const _selectionWatchResumeListeners = new Set();
+
+/**
+ * Suspends live `watchSelection` background Word reads while an Apply write
+ * pass owns the document bridge, preventing `DocumentSelectionChanged` events
+ * fired by Claric's own mutations from launching competing `Word.run` /
+ * `getOoxml()` calls. Reference-counted so nested calls pair cleanly.
+ */
+export function suspendSelectionWatch() {
+    _selectionWatchPauseDepth++;
+}
+
+/** Resumes live `watchSelection` reads and flushes one deferred refresh if needed. */
+export function resumeSelectionWatch() {
+    if (_selectionWatchPauseDepth > 0) _selectionWatchPauseDepth--;
+    if (_selectionWatchPauseDepth === 0) {
+        for (const flush of _selectionWatchResumeListeners) flush();
+    }
+}
+
+async function _withSelectionWatchPaused(fn) {
+    suspendSelectionWatch();
+    try {
+        return await fn();
+    } finally {
+        resumeSelectionWatch();
+    }
+}
+
+export function watchSelection(callback, { debounceMs = 200, isPaused = null } = {}) {
     if (typeof Office === 'undefined' || !Office.context || !Office.context.document
         || !Office.EventType || !Office.EventType.DocumentSelectionChanged) {
         return () => {};
     }
 
     let timer = null;
+    let dirty = false;
+    let inFlight = false;
+    let queuedWhileInFlight = false;
+    let disposed = false;
+
+    const runRead = async () => {
+        if (disposed) return;
+        if (_selectionWatchPauseDepth > 0 || (typeof isPaused === 'function' && isPaused())) {
+            dirty = true;
+            return;
+        }
+        if (inFlight) {
+            queuedWhileInFlight = true;
+            return;
+        }
+        inFlight = true;
+        dirty = false;
+        try {
+            const content = await readSelectionContent();
+            if (!disposed) callback(content);
+        } finally {
+            inFlight = false;
+            if (!disposed && (queuedWhileInFlight || dirty)) {
+                queuedWhileInFlight = false;
+                if (_selectionWatchPauseDepth === 0 && !(typeof isPaused === 'function' && isPaused())) {
+                    onChange();
+                }
+            }
+        }
+    };
+
     const onChange = () => {
+        if (disposed) return;
+        if (_selectionWatchPauseDepth > 0 || (typeof isPaused === 'function' && isPaused())) {
+            dirty = true;
+            if (timer) { clearTimeout(timer); timer = null; }
+            return;
+        }
         if (timer) clearTimeout(timer);
-        timer = setTimeout(async () => {
+        timer = setTimeout(() => {
             timer = null;
-            callback(await readSelectionContent());
+            void runRead();
         }, debounceMs);
     };
+
+    const onResume = () => {
+        if (dirty && !disposed) {
+            dirty = false;
+            onChange();
+        }
+    };
+    _selectionWatchResumeListeners.add(onResume);
 
     Office.context.document.addHandlerAsync(
         Office.EventType.DocumentSelectionChanged,
@@ -1042,6 +1114,8 @@ export function watchSelection(callback, { debounceMs = 200 } = {}) {
     onChange();
 
     return () => {
+        disposed = true;
+        _selectionWatchResumeListeners.delete(onResume);
         if (timer) clearTimeout(timer);
         try {
             Office.context.document.removeHandlerAsync(
@@ -1311,6 +1385,10 @@ async function selectionDiffTarget(context, selection, current, before, after) {
  *   resolve undefined.
  */
 export async function applySelectionAmendment(deps, proposal) {
+    return _withSelectionWatchPaused(() => _applySelectionAmendmentImpl(deps, proposal));
+}
+
+async function _applySelectionAmendmentImpl(deps, proposal) {
     const { appState, log } = deps;
     const { selectionText, amendedText, commentText } = proposal;
 
@@ -1348,7 +1426,7 @@ export async function applySelectionAmendment(deps, proposal) {
                 await context.sync();
                 // Mac Word may reject getOoxml() on a collapsed selection.
                 if (selection.isEmpty) { stale = true; return; }
-                const revisionRead = queueRevisionRead(selection, { includeReviewedText: false });
+                const revisionRead = queueRevisionRead(selection);
                 await context.sync();
                 current = resolveRevisionRead(selection, revisionRead);
                 if (_normalizeSelectionText(current.text) !== _normalizeSelectionText(selectionText)
@@ -1357,17 +1435,32 @@ export async function applySelectionAmendment(deps, proposal) {
                     return;
                 }
                 target = await selectionDiffTarget(context, selection, current, selectionText, amendedText);
+                if (target.range === selection) {
+                    target.preloadedState = current;
+                    target.preloadedRead = revisionRead;
+                }
             } catch (error) {
                 throw new RevisionSafetyError(`Could not verify the selection before applying (${wordErrorDetail(error)}). Reselect the text and draft a fresh proposal.`);
+            }
+            if (trackChanges && !hostSupportsTrackedChanges()) {
+                throw new RevisionSafetyError('This Word host cannot enable tracked changes.');
             }
             const previousMode = Word.ChangeTrackingMode ? context.document.changeTrackingMode : null;
             if (Word.ChangeTrackingMode) {
                 context.document.changeTrackingMode = trackChanges
                     ? Word.ChangeTrackingMode.trackAll
                     : Word.ChangeTrackingMode.off;
+                await context.sync();
             }
             try {
-                const strategyOptions = { ...target.options, trackChanges, contextScope: deps.contextScope };
+                // Outer scope already confirmed and owns tracking mode; passing
+                // trackChanges: false avoids 2 redundant enable/restore syncs.
+                const strategyOptions = {
+                    ...target.options,
+                    trackChanges: false,
+                    contextScope: deps.contextScope,
+                    ...(target.preloadedState ? { preloadedState: target.preloadedState, preloadedRead: target.preloadedRead } : {}),
+                };
                 if (appState.config.lineDiffEnabled) {
                     await applySentenceDiffStrategy(context, target.range, target.text, amendedText, log, strategyOptions);
                 } else if (hasCjk(selectionText) || hasCjk(amendedText)) {
@@ -1514,11 +1607,10 @@ async function _applyTablePatch(deps, proposal) {
             const items = (tablesProxy.items || []).filter((t) => !t.isNullObject);
             tableByIndex = new Map();
             for (let i = 0; i < items.length; i++) {
-                const t = items[i];
-                t.load('isNullObject,rowCount,values,isUniform');
-                await context.sync();
-                tableByIndex.set(i + 1, t);
+                items[i].load('isNullObject,rowCount,values,isUniform');
+                tableByIndex.set(i + 1, items[i]);
             }
+            if (items.length > 0) await context.sync();
             tablesLoaded = true;
         };
         /** Resolves the table proxy for one op (multi-table) or the single
@@ -1606,11 +1698,35 @@ async function _applyTablePatch(deps, proposal) {
                         ? Word.ChangeTrackingMode.trackAll
                         : Word.ChangeTrackingMode.off;
                 }
+                const cellEntries = [];
                 for (const cellPatch of tablePatch.cells) {
                     const t = await tableFor(cellPatch);
-                    if (!t) continue;
-                    const applied = await _patchCell(context, t, cellPatch, log, deps.contextScope);
-                    if (applied) cellsApplied++; else cellsSkipped++;
+                    if (t) cellEntries.push({ t, cellPatch });
+                }
+                // Batch initial cell paragraph loads in groups of 24; fall back
+                // per-cell if a merge-covered coordinate throws on sync.
+                const CELL_BATCH_SIZE = 24;
+                for (let start = 0; start < cellEntries.length; start += CELL_BATCH_SIZE) {
+                    const slice = cellEntries.slice(start, start + CELL_BATCH_SIZE);
+                    let preloadedCells = null;
+                    try {
+                        const batch = slice.map(({ t, cellPatch }) => {
+                            const cell = t.getCell(cellPatch.row - 1, cellPatch.col - 1);
+                            const paragraphs = cell.body.paragraphs;
+                            paragraphs.load('items');
+                            return { cell, paragraphs };
+                        });
+                        await context.sync();
+                        preloadedCells = batch;
+                    } catch (_batchAddrErr) {
+                        // One or more coordinates may be merge-covered; fall back
+                        // to individual addressing inside _patchCell.
+                    }
+                    for (let i = 0; i < slice.length; i++) {
+                        const { t, cellPatch } = slice[i];
+                        const applied = await _patchCell(context, t, cellPatch, log, deps.contextScope, preloadedCells ? preloadedCells[i] : null);
+                        if (applied) cellsApplied++; else cellsSkipped++;
+                    }
                 }
             }
 
@@ -1686,22 +1802,29 @@ async function _applyTablePatch(deps, proposal) {
                         continue;
                     }
                     // Clear the non-anchor cells so Word's concatenation on
-                    // merge yields just the anchor's content.
+                    // merge yields just the anchor's content. Batch paragraph
+                    // loads across all away-cells into one sync.
+                    const awayCells = [];
                     for (let r = m.startRow; r <= m.endRow; r++) {
                         for (let c = m.startCol; c <= m.endCol; c++) {
                             if (r === m.startRow && c === m.startCol) continue;
                             const cell = t.getCell(r - 1, c - 1);
                             const paras = cell.body.paragraphs;
                             paras.load('items');
-                            await context.sync();
+                            awayCells.push({ r, c, paras });
+                        }
+                    }
+                    if (awayCells.length > 0) {
+                        await context.sync();
+                        for (const { r, c, paras } of awayCells) {
                             try {
                                 for (const para of paras.items) para.clear();
                             } catch (clearErr) {
                                 log(`Merge: could not clear R${r}C${c} (${clearErr.message || clearErr})`, 'warning');
                             }
                         }
+                        await context.sync();
                     }
-                    await context.sync();
 
                     for (let r = m.startRow; r <= m.endRow; r++) {
                         for (let c = m.startCol; c <= m.endCol; c++) {
@@ -2022,20 +2145,24 @@ function _setBorderSpec(border, spec, log) {
  *
  * @private
  */
-async function _patchCell(context, table, cellPatch, log, contextScope) {
+async function _patchCell(context, table, cellPatch, log, contextScope, preloaded = null) {
     const label = `R${cellPatch.row}C${cellPatch.col}`;
-    let cell;
-    try {
-        cell = table.getCell(cellPatch.row - 1, cellPatch.col - 1);
-        const paragraphs = cell.body.paragraphs;
-        paragraphs.load('items');
-        await context.sync();
-        if (paragraphs.items.length === 0) return false; // a cell always holds ≥1 paragraph
-    } catch (addrErr) {
-        log(`Cell ${label}: could not be addressed (${addrErr.name || 'Error'} — likely merge-covered), skipped`, 'warning');
-        return false;
+    let paragraphs;
+    if (preloaded) {
+        paragraphs = preloaded.paragraphs;
+        if (paragraphs.items.length === 0) return false;
+    } else {
+        try {
+            const cell = table.getCell(cellPatch.row - 1, cellPatch.col - 1);
+            paragraphs = cell.body.paragraphs;
+            paragraphs.load('items');
+            await context.sync();
+            if (paragraphs.items.length === 0) return false; // a cell always holds ≥1 paragraph
+        } catch (addrErr) {
+            log(`Cell ${label}: could not be addressed (${addrErr.name || 'Error'} — likely merge-covered), skipped`, 'warning');
+            return false;
+        }
     }
-    const paragraphs = cell.body.paragraphs;
     const items = paragraphs.items;
 
     if (items.length === 1) {
@@ -2203,8 +2330,6 @@ async function _applyMixedTableAmendment(deps, proposal) {
                     if (origText.trim() === newText.trim()) continue;
 
                     const paraRange = paraItems[op.origIdx].getRange(Word.RangeLocation.content);
-                    paraRange.load('text');
-                    await context.sync();
                     try {
                         const diffOptions = { trackChanges: false, paragraph: true, verificationParagraph: paraItems[op.origIdx], contextScope: deps.contextScope };
                         if (hasCjk(origText) || hasCjk(newText)) {
@@ -2739,13 +2864,17 @@ export async function discardHeaderFooterProposal(deps, proposal) {
 }
 
 export async function applyHeaderFooterProposal(deps, proposal, options = {}) {
-    const actions = await loadHeaderFooterActions({ signal: options.signal });
-    return actions.applyHeaderFooterProposal(deps, proposal, options);
+    return _withSelectionWatchPaused(async () => {
+        const actions = await loadHeaderFooterActions({ signal: options.signal });
+        return actions.applyHeaderFooterProposal(deps, proposal, options);
+    });
 }
 
 export async function applyPageLayoutProposal(deps, proposal, options = {}) {
-    const actions = await loadPageLayoutActions({ signal: options.signal });
-    return actions.applyPageLayoutProposal(deps, proposal, options);
+    return _withSelectionWatchPaused(async () => {
+        const actions = await loadPageLayoutActions({ signal: options.signal });
+        return actions.applyPageLayoutProposal(deps, proposal, options);
+    });
 }
 
 export async function discardFormatProposal(deps, proposal) {
@@ -2762,8 +2891,10 @@ export async function discardFormatProposal(deps, proposal) {
 }
 
 export async function applyFormatProposal(deps, proposal, options = {}) {
-    const actions = await loadFormatActions({ signal: options.signal });
-    return actions.applyFormatProposal(deps, proposal, options);
+    return _withSelectionWatchPaused(async () => {
+        const actions = await loadFormatActions({ signal: options.signal });
+        return actions.applyFormatProposal(deps, proposal, options);
+    });
 }
 
 /** Maximum width of an inserted illustration, in points (A4/Letter content width is ~450-470pt). */
@@ -2884,6 +3015,7 @@ async function designIllustrationProposal(deps, { instruction, onToken, onReason
         }
         const prompt = buildImagePrompt(imageInstruction, documentText);
         try {
+            const { generateImage } = await loadImageClient({ signal });
             const generated = await generateImage(imageConfig, prompt, log, signal);
             return {
                 instruction: (instruction || '').trim(),
@@ -3154,6 +3286,7 @@ export async function runDocumentSkill(deps, { category, promptTemplate, comment
     log(`Found ${docModel.paragraphs.length} paragraphs (~${docModel.totalTokens} tokens)`, 'info');
 
     // Step 2: Chunk document
+    const { chunkDocument } = await loadDocumentChunker({ signal });
     const chunks = chunkDocument(docModel, { maxTokens: 6000 });
     log(`Split into ${chunks.length} chunks`, 'info');
 
@@ -3247,7 +3380,7 @@ export async function runDocumentSkill(deps, { category, promptTemplate, comment
             ? results.filter((r) => !r.amendment || (r.chunk && chunkIds.includes(r.chunk.id)))
             : results;
         log(`Applying changes to document${Array.isArray(chunkIds) ? ` (${selected.length} of ${results.length} section(s))` : ''}...`, 'info');
-        const applicationResult = await applyChunkResults(selected, bookmarkMap, {
+        const applicationResult = await _withSelectionWatchPaused(() => applyChunkResults(selected, bookmarkMap, {
             trackChangesEnabled: appState.config.trackChangesEnabled,
             lineDiffEnabled: appState.config.lineDiffEnabled,
             contextScope: deps.contextScope,
@@ -3256,7 +3389,7 @@ export async function runDocumentSkill(deps, { category, promptTemplate, comment
             ...(signal ? { signal } : {}),
             ...(onChunkApplied ? { onChunkApplied } : {}),
             ...(onApplyProgress ? { onProgress: onApplyProgress } : {}),
-        });
+        }));
         for (const id of applicationResult.failedChunkIds || []) recoverableIds.add(id);
 
         // On a pause (interrupted) the not-yet-applied chunks must keep their
@@ -3347,12 +3480,12 @@ export async function runDocumentSkill(deps, { category, promptTemplate, comment
             Object.assign(original, proposal);
             const preview = { before: proposal.chunk.paragraphs.map((p) => p.text).join('\n'), after: proposal.amendment };
             if (onProposal) onProposal(preview);
-            result = await applyChunkResults([{ ...proposal, comment: null }], new Map([[id, bookmarkMap.get(id)]]), {
+            result = await _withSelectionWatchPaused(() => applyChunkResults([{ ...proposal, comment: null }], new Map([[id, bookmarkMap.get(id)]]), {
                 trackChangesEnabled: appState.config.trackChangesEnabled,
                 lineDiffEnabled: appState.config.lineDiffEnabled, contextScope: deps.contextScope, log, signal, onChunkApplied, onProgress: onApplyProgress,
                 chunkOriginals: new Map([[id, proposal.chunk.paragraphs.map((p) => p.text)]]),
                 chunkRevisionFingerprints: new Map([[id, proposal.chunk.paragraphs.map((p) => p.revisionFingerprint)]]),
-            });
+            }));
             if (!result.interrupted && !(result.failedChunkIds?.length) && !(result.errors?.length)) {
                 recoverableIds.delete(id);
                 await cleanupBookmarks(new Map([[id, bookmarkMap.get(id)]]));
@@ -3502,7 +3635,7 @@ export async function retryFailedChunks(deps, {
                 const selected = results.filter((r) => r.status === 'fulfilled' && !state.consumed.has(r.chunkId)
                     && (!Array.isArray(ids) || ids.includes(r.chunkId)));
                 try {
-                    const result = await applyChunkResults(selected, retryBookmarks, {
+                    const result = await _withSelectionWatchPaused(() => applyChunkResults(selected, retryBookmarks, {
                         trackChangesEnabled: appState.config.trackChangesEnabled,
                         lineDiffEnabled: appState.config.lineDiffEnabled,
                         contextScope: deps.contextScope,
@@ -3513,7 +3646,7 @@ export async function retryFailedChunks(deps, {
                         },
                         chunkOriginals: new Map(chunks.map((c) => [c.id, c.paragraphs.map((p) => p.text)])),
                         chunkRevisionFingerprints: new Map(chunks.map((c) => [c.id, c.paragraphs.map((p) => p.revisionFingerprint)])),
-                    });
+                    }));
                     for (const id of result.attemptedChunkIds || result.appliedChunkIds || []) state.consumed.add(id);
                     for (const id of [...result.partialChunkIds || [], ...result.uncertainChunkIds || []]) state.uncertain.add(id);
                     const completed = new Map([...retryBookmarks].filter(([id]) => state.consumed.has(id)
@@ -3656,6 +3789,7 @@ export async function runSummarySkill(deps, { promptTemplate, onToken, onReasoni
         // Title lookup failed -- use default
     }
 
+    const { createSummaryDocument, buildSummaryHtml } = await loadDocumentGenerator({ signal });
     const html = buildSummaryHtml(llmResponse, comments, docTitle);
     await createSummaryDocument(html, docTitle, log);
     log('Summary document opened successfully.', 'success');

@@ -17,7 +17,7 @@ export async function verifyMutationText(context, range, expected, options = {},
         const read = queueRevisionRead(target, { ...options, singleParagraphContent: true });
         if (!read) throw new MutationSafetyError(new Error('Native object read-back is unavailable. Inspect Word before retrying.'));
         await context.sync();
-        const state = resolveRevisionRead(target, read, { ...options, singleParagraphContent: true });
+        const state = resolveRevisionRead(target, read, { ...options, singleParagraphContent: true, includeFingerprint: false });
         const wanted = normalizeWordText(expected);
         const mismatches = [];
         if (state.paragraphCount !== 1) mismatches.push(`paragraph count: expected 1, received ${state.paragraphCount}`);
@@ -50,7 +50,7 @@ export async function verifyMutationText(context, range, expected, options = {},
     // Current reviewed text is Word's final view, excluding deleted runs.
     // Unlike an OOXML export, it has no synthetic trailing paragraph whose
     // copied revision properties can masquerade as an extra line break.
-    let actual = comparable(current ? current.value : resolveRevisionRead(target, read, options).text);
+    let actual = comparable(current ? current.value : resolveRevisionRead(target, read, { ...options, includeFingerprint: false }).text);
     const wanted = comparable(expected);
     const singleParagraphContent = options.paragraph
         && (options.nativeTargets || options.verificationParagraph || options.singleParagraphContent);
@@ -58,7 +58,7 @@ export async function verifyMutationText(context, range, expected, options = {},
         || /[(\uF000-\uF0FF\r\n\uD835]/.test(current.value) || /\uD835/.test(wanted))) {
         // Use fresh XML to explain native serialization differences, including
         // a tracked deletion that can appear for the first time after writing.
-        const readOptions = singleParagraphContent ? { ...options, singleParagraphContent: true } : options;
+        const readOptions = singleParagraphContent ? { ...options, singleParagraphContent: true, includeFingerprint: false } : { ...options, includeFingerprint: false };
         const xml = queueRevisionRead(target, readOptions);
         if (xml) {
             await context.sync();
@@ -79,5 +79,109 @@ export async function verifyMutationText(context, range, expected, options = {},
     if (actual !== wanted) {
         const source = current ? 'current text' : 'OOXML';
         throw new MutationSafetyError(new Error(`Native read-back differs from the proposal (${source}: ${textMismatchDetail(wanted, actual)}). Inspect Word before retrying.`));
+    }
+}
+
+/**
+ * Verifies multiple mutated ranges in ONE batched `context.sync()` round-trip
+ * (with a second batched sync only for ranges whose native text requires XML
+ * reconciliation). Throws the first MutationSafetyError annotated with
+ * `itemIndex` so callers report exact per-paragraph progress/error stages.
+ *
+ * @param {Word.RequestContext} context
+ * @param {Array<{range: Word.Range, expected: string, options?: object, insertedRanges?: Word.Range[]}>} items
+ */
+export async function verifyMutationTextBatch(context, items) {
+    if (!items.length) return;
+    const prepared = items.map((item, itemIndex) => {
+        const options = item.options || {};
+        const insertedRanges = item.insertedRanges || [];
+        const target = options.verificationParagraph
+            ? options.verificationParagraph.getRange('Content')
+            : insertedRanges.filter(Boolean).reduce((scope, inserted) => scope.expandTo(inserted), item.range);
+        if (options.verifiedInlineFingerprint) {
+            const read = queueRevisionRead(target, { ...options, singleParagraphContent: true });
+            if (!read) {
+                throw Object.assign(new MutationSafetyError(new Error('Native object read-back is unavailable. Inspect Word before retrying.')), { itemIndex });
+            }
+            return { itemIndex, target, expected: item.expected, options, inline: true, read, current: null };
+        }
+        const current = queueCurrentTextRead(target);
+        const read = current ? null : queueRevisionRead(target);
+        return { itemIndex, target, expected: item.expected, options, inline: false, read, current };
+    });
+
+    if (prepared.some((entry) => entry.current || entry.read)) {
+        await context.sync();
+    }
+
+    const needXmlFallback = [];
+    for (const entry of prepared) {
+        const { itemIndex, target, expected, options, inline, read, current } = entry;
+        if (inline) {
+            const state = resolveRevisionRead(target, read, { ...options, singleParagraphContent: true, includeFingerprint: false });
+            const wanted = normalizeWordText(expected);
+            const mismatches = [];
+            if (state.paragraphCount !== 1) mismatches.push(`paragraph count: expected 1, received ${state.paragraphCount}`);
+            if (state.text !== wanted) mismatches.push(`prose: ${textMismatchDetail(wanted, state.text)}`);
+            if (state.protectedStructure && !state.fieldOnlyProtection) mismatches.push('unsupported protected structure');
+            if (state.inlineFingerprint !== options.verifiedInlineFingerprint) {
+                mismatches.push(`native objects: ${rangeFingerprintDifference(options.verifiedInlineFingerprint, state.inlineFingerprint)}`);
+            }
+            if (mismatches.length) {
+                const mismatch = mismatches.join('; ');
+                try {
+                    recordNativeTextMismatch(read, state, {
+                        phase: 'post-write', expectedText: wanted, mismatch, contextScope: options.contextScope,
+                    });
+                } catch { /* diagnostics must not mask an uncertain write */ }
+                throw Object.assign(new MutationSafetyError(new Error(`Native object or prose read-back differs from the proposal (${mismatch}). Inspect Word before retrying.`)), { itemIndex });
+            }
+            continue;
+        }
+        if (!current && !read) continue;
+        if (current && typeof current.value !== 'string') {
+            throw Object.assign(new MutationSafetyError(new Error('Native current-text read-back is unreadable. Inspect Word before retrying.')), { itemIndex });
+        }
+        const comparable = (text) => options.paragraph ? normalizeWordText(text) : normalizeRevisionText(text);
+        const actual = comparable(current ? current.value : resolveRevisionRead(target, read, { ...options, includeFingerprint: false }).text);
+        const wanted = comparable(expected);
+        if (actual === wanted) continue;
+        const singleParagraphContent = options.paragraph
+            && (options.nativeTargets || options.verificationParagraph || options.singleParagraphContent);
+        if (current && (singleParagraphContent || hasNativeFieldCodes(current.value)
+            || /[(\uF000-\uF0FF\r\n\uD835]/.test(current.value) || /\uD835/.test(wanted))) {
+            const readOptions = singleParagraphContent
+                ? { ...options, singleParagraphContent: true, includeFingerprint: false }
+                : { ...options, includeFingerprint: false };
+            const xml = queueRevisionRead(target, readOptions);
+            if (xml) {
+                needXmlFallback.push({ entry, comparable, wanted, singleParagraphContent, readOptions, xml });
+                continue;
+            }
+        }
+        const source = current ? 'current text' : 'OOXML';
+        throw Object.assign(new MutationSafetyError(new Error(`Native read-back differs from the proposal (${source}: ${textMismatchDetail(wanted, actual)}). Inspect Word before retrying.`)), { itemIndex });
+    }
+
+    if (needXmlFallback.length) {
+        await context.sync();
+        for (const { entry, comparable, wanted, singleParagraphContent, readOptions, xml } of needXmlFallback) {
+            const { itemIndex, target, options, current } = entry;
+            let actual = comparable(current.value);
+            const state = resolveRevisionRead(target, xml, readOptions);
+            const reviewed = xml.currentText?.value;
+            const projection = typeof reviewed === 'string'
+                ? projectNativeText(state, reviewed, { trimEnd: !options.paragraph }) : null;
+            if (projection) actual = comparable(projection.text);
+            else if (singleParagraphContent && matchesReviewedDeletion(state, reviewed)) actual = comparable(state.text);
+            if (actual !== wanted) {
+                try {
+                    recordNativeTextMismatch(xml, state, { phase: 'post-write', expectedText: wanted,
+                        mismatch: textMismatchDetail(wanted, actual), contextScope: options.contextScope });
+                } catch { /* diagnostics must not mask an uncertain write */ }
+                throw Object.assign(new MutationSafetyError(new Error(`Native read-back differs from the proposal (current text: ${textMismatchDetail(wanted, actual)}). Inspect Word before retrying.`)), { itemIndex });
+            }
+        }
     }
 }

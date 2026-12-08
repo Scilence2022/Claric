@@ -26,6 +26,8 @@ export const loadMcpRuntime = (options) => loadLazyModule('mcp-runtime',
     () => import(/* webpackChunkName: "mcp-runtime" */ '../lib/mcp-runtime.js'), { label: 'MCP tools', ...options });
 export const loadChunkProcessor = (options) => loadLazyModule('chunk-processor',
     () => import(/* webpackChunkName: "chunk-processor" */ '../lib/orchestrator.js'), { label: 'document processing tools', ...options });
+export const loadDocumentChunker = (options) => loadLazyModule('document-chunker',
+    () => import(/* webpackChunkName: "chunk-processor" */ '../lib/document-chunker.js'), { label: 'document chunking tools', ...options });
 export const loadTableCreation = (options) => loadLazyModule('table-creation',
     () => import(/* webpackChunkName: "table-creation" */ './table-creation.js'), { label: 'table creation tools', ...options });
 export const loadTablePatch = (options) => loadLazyModule('table-patch',
@@ -34,6 +36,10 @@ export const loadEditScope = (options) => loadLazyModule('edit-scope',
     () => import(/* webpackChunkName: "edit-scope" */ '../lib/edit-scope.js'), { label: 'edit scope guard', ...options });
 export const loadCommentActions = (options) => loadLazyModule('comment-actions',
     () => import(/* webpackChunkName: "comment-actions" */ './comment-actions.js'), { label: 'comment tools', ...options });
+export const loadImageClient = (options) => loadLazyModule('image-client',
+    () => import(/* webpackChunkName: "image-client" */ '../lib/image-client.js'), { label: 'image generation client', ...options });
+export const loadDocumentGenerator = (options) => loadLazyModule('document-generator',
+    () => import(/* webpackChunkName: "document-generator" */ '../lib/document-generator.js'), { label: 'summary document generator', ...options });
 
 /** Check the whole plan's required code before reading Word or calling task models. */
 export async function preloadTaskModules(tasks, options = {}) {

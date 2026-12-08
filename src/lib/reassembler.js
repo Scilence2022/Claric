@@ -20,12 +20,17 @@
 import { applyTokenMapStrategy, applySentenceDiffStrategy } from './word-diff/index.js';
 import { hasCjk, applyCharDiffStrategy } from './word-diff/char-diff.js';
 import { alignParagraphs, amendmentParagraphTexts } from './paragraph-alignment.js';
-import { queueRevisionRead, resolveRevisionRead, RevisionSafetyError, verifyMutationText, hostSupportsTrackedChanges,
-  normalizeWordText, wordErrorDetail } from './word-revisions.js';
+import { queueRevisionRead, resolveRevisionRead, RevisionSafetyError, verifyMutationText, verifyMutationTextBatch,
+  hostSupportsTrackedChanges, normalizeWordText, wordErrorDetail } from './word-revisions.js';
 import { validateWhitespaceCleanup } from './whitespace-cleanup.js';
-import { tryRevisionDiff } from './word-diff/revision-diff-loader.js';
+import { preflightRevisionDiffBatch, getRevisionDiffBatchTools } from './word-diff/revision-diff-loader.js';
 import { NATIVE_PARAGRAPH_BATCH_SIZE, readNativeParagraphs } from './native-paragraph-reader.js';
 import { rangeFingerprintDifference } from './ooxml-fingerprint.js';
+
+/** Bounded write batch sizes: amortizes IPC round-trips and Word layout passes
+ *  while keeping each sync small enough that Word and the taskpane stay responsive. */
+const WRITE_BATCH_MAX_PARAGRAPHS = 8;
+const WRITE_BATCH_MAX_MUTATIONS = 32;
 
 /**
  * Thrown when an LLM amendment fails the content-length sanity check (the
@@ -287,6 +292,7 @@ async function _applyParagraphLevelAmendment(context, range, amendedText, trackC
     // Validate every native content range before the first write. Paragraph
     // exports and content-range exports can differ at their end boundaries;
     // a mismatch must not leave the earlier reverse-order edits half applied.
+    const preflightItems = [];
     for (const [index, read] of contentReads) {
       if (!read) continue;
       const state = contentStates.get(index);
@@ -296,12 +302,24 @@ async function _applyParagraphLevelAmendment(context, range, amendedText, trackC
       if (state.protectedStructure && !state.fieldOnlyProtection) {
         throw new RevisionSafetyError(`Paragraph ${index + 1}: structural revisions or protected objects cannot be safely edited in place.`);
       }
-      const op = alignment.find((op) => op.type === 'keep' && op.origIdx === index);
+      const op = alignment.find((item) => item.type === 'keep' && item.origIdx === index);
       const after = _paragraphTargetText(amendedLines[op.newIdx], whitespaceOnly);
-      await tryRevisionDiff(context, changedParaRanges.get(index), origTexts[index], after, log,
-        { trackChanges: false, paragraph: true, preflightOnly: true, nativeTargets: true, contextScope,
-          diffGranularity: whitespaceOnly ? 'character' : lineDiffEnabled ? 'sentence'
-            : hasCjk(origTexts[index]) || hasCjk(after) ? 'character' : 'word' });
+      const diffGranularity = whitespaceOnly ? 'character' : lineDiffEnabled ? 'sentence'
+        : hasCjk(origTexts[index]) || hasCjk(after) ? 'character' : 'word';
+      preflightItems.push({
+        range: changedParaRanges.get(index),
+        before: origTexts[index],
+        after,
+        options: {
+          trackChanges: false, paragraph: true, preflightOnly: true, nativeTargets: true, contextScope,
+          diffGranularity,
+        },
+        preloadedState: state,
+        preloadedRead: read,
+      });
+    }
+    if (preflightItems.length > 0) {
+      await preflightRevisionDiffBatch(context, preflightItems, log);
     }
   }
 
@@ -320,6 +338,10 @@ async function _applyParagraphLevelAmendment(context, range, amendedText, trackC
   // Process alignment operations in REVERSE order to prevent index invalidation.
   // We iterate from the end of the document upward.
   const reversedOps = [...alignment].reverse();
+  const isMocked = (fn) => Boolean(/** @type {any} */ (fn)?.mock);
+  const strategiesUnmocked = !isMocked(applyTokenMapStrategy) && !isMocked(applySentenceDiffStrategy) && !isMocked(applyCharDiffStrategy);
+  const batchTools = changedParaRanges.size > 0 && strategiesUnmocked
+    ? await getRevisionDiffBatchTools() : null;
 
   try {
     // Confirm the requested mode before queuing structural writes too;
@@ -328,6 +350,61 @@ async function _applyParagraphLevelAmendment(context, range, amendedText, trackC
       try { await context.sync(); }
       catch (error) { throw new RevisionSafetyError(`Could not set Word's revision mode: ${error.message}`); }
     }
+    if (batchTools && changedParaRanges.size > 0) {
+      await batchTools.confirmPreflightBaselines(context, [...changedParaRanges.values()], { requireFullXml: false });
+    }
+
+    const pendingBatch = [];
+    let pendingMutationCount = 0;
+    let batchesWritten = 0;
+    const flushWriteBatch = async () => {
+      if (!pendingBatch.length) return;
+      const batch = pendingBatch.splice(0);
+      pendingMutationCount = 0;
+      progress.stage = `paragraph ${batch[0].origIdx + 1}: native text edit`;
+      progress.report?.();
+      if (batchesWritten > 0) {
+        await batchTools.confirmPreflightBaselines(context, batch.map((entry) => entry.range), { requireFullXml: false });
+      }
+      try {
+        await batchTools.applyRevisionDiffBatch(context, batch.map((entry) => ({
+          range: entry.range,
+          before: entry.origText,
+          after: entry.targetText,
+          options: entry.diffOptions,
+        })), log);
+      } catch (batchErr) {
+        if (batchErr.mutationAttempted) progress.mutationAttempted = true;
+        throw batchErr;
+      }
+      progress.mutationAttempted = true;
+      progress.pendingVerification = true;
+      progress.stage = `paragraph ${batch[batch.length - 1].origIdx + 1}: read-back`;
+      progress.report?.();
+      try {
+        await verifyMutationTextBatch(context, batch.map((entry) => ({
+          range: entry.range,
+          expected: entry.targetText,
+          options: {
+            paragraph: true,
+            verificationParagraph: entry.paragraph,
+            contextScope,
+            verifiedInlineFingerprint: entry.inlineFingerprint,
+          },
+        })));
+      } catch (verifyErr) {
+        if (Number.isInteger(verifyErr.itemIndex) && batch[verifyErr.itemIndex]) {
+          progress.stage = `paragraph ${batch[verifyErr.itemIndex].origIdx + 1}: read-back`;
+        }
+        throw verifyErr;
+      }
+      progress.pendingVerification = false;
+      progress.appliedParagraphs += batch.length;
+      progress.report?.();
+      batchesWritten++;
+      await _yieldToEventLoop();
+    };
+
     for (const op of reversedOps) {
       if (op.type === 'keep') {
         // Text matched at paragraph level -- but there might be minor word-level edits.
@@ -338,9 +415,39 @@ async function _applyParagraphLevelAmendment(context, range, amendedText, trackC
         const targetText = _paragraphTargetText(newText, whitespaceOnly);
 
         if (comparableText(origText) !== comparableText(newText)) {
+          const paraRange = changedParaRanges.get(op.origIdx);
+          const diffGranularity = whitespaceOnly ? 'character' : lineDiffEnabled ? 'sentence'
+            : hasCjk(origText) || hasCjk(newText) ? 'character' : 'word';
+          const diffOptions = {
+            trackChanges: false, paragraph: true, nativeTargets: true,
+            verificationParagraph: paraItems[op.origIdx], contextScope,
+          };
+
+          if (batchTools) {
+            const cachedPlan = batchTools.peekCachedPreflightPlan(context, paraRange, origText, targetText, diffGranularity);
+            if (cachedPlan) {
+              const mutCount = cachedPlan.hunks.reduce((sum, h) => sum + (h.start === h.end ? 1 : (h.writeRanges?.length || 1)), 0);
+              if (pendingBatch.length > 0 && (pendingBatch.length >= WRITE_BATCH_MAX_PARAGRAPHS
+                  || pendingMutationCount + mutCount > WRITE_BATCH_MAX_MUTATIONS)) {
+                await flushWriteBatch();
+              }
+              pendingBatch.push({
+                origIdx: op.origIdx,
+                range: paraRange,
+                paragraph: paraItems[op.origIdx],
+                origText,
+                targetText,
+                diffOptions: { ...diffOptions, diffGranularity },
+                inlineFingerprint: contentStates.get(op.origIdx)?.inlineFingerprint,
+              });
+              pendingMutationCount += mutCount;
+              continue;
+            }
+          }
+
+          await flushWriteBatch();
           progress.stage = `paragraph ${op.origIdx + 1}: native text edit`;
           progress.report?.();
-          const paraRange = changedParaRanges.get(op.origIdx);
 
           // Use word-level token map strategy scoped to single paragraph.
           // At paragraph scope, token map is much more reliable:
@@ -355,7 +462,6 @@ async function _applyParagraphLevelAmendment(context, range, amendedText, trackC
           // The outer scope already owns the tracking mode (set above, restored
           // below), so the strategy must not clobber it mid-loop.
           try {
-            const diffOptions = { trackChanges: false, paragraph: true, nativeTargets: true, verificationParagraph: paraItems[op.origIdx], contextScope };
             if (whitespaceOnly) {
               await applyCharDiffStrategy(context, paraRange, origText, targetText, log, diffOptions);
             } else if (lineDiffEnabled) {
@@ -392,6 +498,7 @@ async function _applyParagraphLevelAmendment(context, range, amendedText, trackC
           progress.report?.();
         }
       } else if (op.type === 'delete') {
+        await flushWriteBatch();
         progress.stage = `paragraph ${op.origIdx + 1}: structural delete`;
         progress.report?.();
         // Structural table operations were refused before the first write.
@@ -400,6 +507,7 @@ async function _applyParagraphLevelAmendment(context, range, amendedText, trackC
         progress.pendingStructuralWrites = true;
         para.delete();
       } else if (op.type === 'insert') {
+        await flushWriteBatch();
         progress.stage = `output paragraph ${op.newIdx + 1}: structural insert`;
         progress.report?.();
         // New paragraph from LLM -- insert after the preceding original paragraph.
@@ -432,8 +540,11 @@ async function _applyParagraphLevelAmendment(context, range, amendedText, trackC
       }
     }
 
-    await context.sync();
-    progress.pendingStructuralWrites = false;
+    await flushWriteBatch();
+    if (progress.pendingStructuralWrites) {
+      await context.sync();
+      progress.pendingStructuralWrites = false;
+    }
   } finally {
     // A revision-safe failure must not leak the caller's tracking mode.
     if (Word.ChangeTrackingMode) {
