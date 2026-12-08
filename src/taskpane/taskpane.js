@@ -268,8 +268,11 @@ async function initialize() {
 
     // Live selection preview above the input bar (text snippet + image
     // thumbnails; image-bearing selections enter the turn's context via the
-    // image tool session at submit time)
-    watchSelection((content) => input.setSelectionPreview(content));
+    // image tool session at submit time). Paused while a document apply owns
+    // the Word bridge to prevent competing Word.run / getOoxml() reads.
+    watchSelection((content) => input.setSelectionPreview(content), {
+        isPaused: () => appState.isProcessingDoc === true,
+    });
 
     // Startup hygiene: chunk bookmarks from a run interrupted by a reload
     // (or a crash) are unreferenced — no in-memory apply/discard closure

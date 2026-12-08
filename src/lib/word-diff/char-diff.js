@@ -48,7 +48,8 @@ export function hasCjk(text) {
  * @returns {Array<[number, string]>} diff-match-patch ops ([[-1|0|1, text], ...])
  */
 export function computeCharEdits(originalText, newText) {
-    return /** @type {Array<[number, string]>} */ (diffUnicodeScalars(originalText, newText));
+    const semanticCleanup = hasCjk(originalText) || hasCjk(newText);
+    return /** @type {Array<[number, string]>} */ (diffUnicodeScalars(originalText, newText, { semanticCleanup }));
 }
 
 /** Safety cap: more ops than this means the texts diverged too much for

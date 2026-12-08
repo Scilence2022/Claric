@@ -1,7 +1,20 @@
 /** Unicode-safe edit planning shared by draft checks and native Word writes. */
 import DiffMatchPatch from './vendor/diff-match-patch.js';
 
-export function diffUnicodeScalars(before, after) {
+function isWhitespaceOnlyEncoded(diffs, values) {
+    let hasEdit = false;
+    for (let i = 0; i < diffs.length; i++) {
+        if (diffs[i][0] === 0) continue;
+        hasEdit = true;
+        const encoded = diffs[i][1];
+        for (let j = 0; j < encoded.length; j++) {
+            if (!/^\s+$/.test(values[encoded.charCodeAt(j)])) return false;
+        }
+    }
+    return hasEdit;
+}
+
+export function diffUnicodeScalars(before, after, { semanticCleanup = false } = {}) {
     const values = [''];
     const ids = new Map();
     const encode = (text) => Array.from(text || '').map((scalar) => {
@@ -9,7 +22,12 @@ export function diffUnicodeScalars(before, after) {
         if (values.length > 0xd7ff) throw new Error('Too many distinct characters for a safe text diff.');
         return String.fromCharCode(ids.get(scalar));
     }).join('');
-    return new DiffMatchPatch().diff_main(encode(before), encode(after), false)
+    const dmp = new DiffMatchPatch();
+    const diffs = dmp.diff_main(encode(before), encode(after), false);
+    if (semanticCleanup && !isWhitespaceOnlyEncoded(diffs, values)) {
+        dmp.diff_cleanupSemantic(diffs);
+    }
+    return diffs
         .map(([op, encoded]) => [op, Array.from(encoded).map((id) => values[id.charCodeAt(0)]).join('')]);
 }
 

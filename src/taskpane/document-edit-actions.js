@@ -429,6 +429,7 @@ export async function applyDocumentEdit(deps, proposal, { signal } = {}) {
                         return name;
                     } });
             }
+            const baselineById = new Map(baselines.map((e) => [e.id, e.xml.value]));
             const replacements = patch.changes.filter((c) => c.kind === 'replace');
             inserts.sort((a, b) =>
                 (anchor.anchors[b.afterId]?.block.index ?? -1) - (anchor.anchors[a.afterId]?.block.index ?? -1));
@@ -437,10 +438,15 @@ export async function applyDocumentEdit(deps, proposal, { signal } = {}) {
                 if (change.kind === 'replace') {
                     const paragraph = targets.get(change.blockId);
                     const range = paragraph.getRange(Word.RangeLocation.content);
-                    const xml = range.getOoxml();
-                    await context.sync();
-                    check(signal);
-                    const currentText = finalText(xml.value);
+                    let currentText;
+                    if (!moveState && baselineById.has(change.blockId)) {
+                        currentText = finalText(baselineById.get(change.blockId));
+                    } else {
+                        const xml = range.getOoxml();
+                        await context.sync();
+                        check(signal);
+                        currentText = finalText(xml.value);
+                    }
                     if (currentText !== change.before) throw new Error('Replacement text changed before application.');
                     anchor.attempted = true;
                     const strategy = deps.appState.config.lineDiffEnabled ? applySentenceDiffStrategy
@@ -467,8 +473,8 @@ export async function applyDocumentEdit(deps, proposal, { signal } = {}) {
                         if (format) for (const [key, value] of Object.entries(format)) added.font[key] = value;
                         written.push({ paragraph: added, expected: text, format });
                     }
+                    await context.sync();
                 }
-                await context.sync();
                 result.appliedOperationIds.push(change.id);
             }
             check(signal);

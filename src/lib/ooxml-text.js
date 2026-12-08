@@ -68,25 +68,77 @@ function visibleText(node) {
     return text;
 }
 
+let _domParser = null;
+function getDomParser() {
+    if (!_domParser) _domParser = new DOMParser();
+    return _domParser;
+}
+
 /**
- * Parses OOXML and returns the root element to extract from: the
- * /word/document.xml part when the pkg:package wrapper is present (sibling
- * parts such as comments.xml also carry w:t and would pollute the result),
- * otherwise the document element itself.
+ * Extracts one `<pkg:part ...>...</pkg:part>` substring by its exact part name
+ * without parsing the entire OPC flat-XML package (which frequently includes
+ * 100-300 KB of styles/numbering/theme/font parts). Returns null on any
+ * unexpected structure so callers fall back to full-package DOMParser.
  *
  * @param {string} ooxml
- * @returns {Element|null} null when the input is missing or unparseable
+ * @param {string} partName
+ * @returns {string|null}
  */
-export function documentPartRoot(ooxml) {
-    if (!ooxml || typeof ooxml !== 'string') return null;
+function slicePackagePart(ooxml, partName) {
+    let searchFrom = 0;
+    while (searchFrom < ooxml.length) {
+        const nameIdx = ooxml.indexOf(partName, searchFrom);
+        if (nameIdx < 0) return null;
+        const quote = ooxml[nameIdx - 1];
+        if ((quote === '"' || quote === "'") && ooxml[nameIdx + partName.length] === quote) {
+            const tagStart = ooxml.lastIndexOf('<pkg:part', nameIdx);
+            if (tagStart >= 0) {
+                const openEnd = ooxml.indexOf('>', tagStart);
+                if (openEnd >= nameIdx + partName.length && ooxml[openEnd - 1] !== '/') {
+                    const closeTag = '</pkg:part>';
+                    const closeIdx = ooxml.indexOf(closeTag, openEnd + 1);
+                    if (closeIdx >= 0) return ooxml.slice(tagStart, closeIdx + closeTag.length);
+                }
+            }
+        }
+        searchFrom = nameIdx + partName.length;
+    }
+    return null;
+}
+
+/**
+ * Builds a minimal `<pkg:package>` containing only `/word/document.xml` (and
+ * `/word/_rels/document.xml.rels` when requested and hyperlinks are present)
+ * while keeping the original `<pkg:package ...>` namespace declarations intact.
+ *
+ * @param {string} ooxml
+ * @param {boolean} includeRelsIfHyperlink
+ * @returns {string|null}
+ */
+function sliceDocumentPackage(ooxml, includeRelsIfHyperlink) {
+    const pkgStart = ooxml.indexOf('<pkg:package');
+    if (pkgStart < 0) return null;
+    const pkgOpenEnd = ooxml.indexOf('>', pkgStart);
+    if (pkgOpenEnd < 0 || ooxml[pkgOpenEnd - 1] === '/') return null;
+    const docPart = slicePackagePart(ooxml, '/word/document.xml');
+    if (!docPart) return null;
+    const relsPart = includeRelsIfHyperlink && docPart.includes('hyperlink')
+        ? slicePackagePart(ooxml, '/word/_rels/document.xml.rels')
+        : null;
+    return ooxml.slice(pkgStart, pkgOpenEnd + 1) + docPart + (relsPart || '') + '</pkg:package>';
+}
+
+function parseXmlDocument(xml) {
     let doc;
     try {
-        doc = new DOMParser().parseFromString(ooxml, 'text/xml');
+        doc = getDomParser().parseFromString(xml, 'text/xml');
     } catch {
         return null;
     }
-    if (doc.getElementsByTagName('parsererror').length > 0) return null;
+    return doc.getElementsByTagName('parsererror').length > 0 ? null : doc;
+}
 
+function extractDocumentRoot(doc) {
     let parts = doc.getElementsByTagNameNS(PKG_NS, 'part');
     if (parts.length === 0) parts = doc.getElementsByTagName('pkg:part');
     for (const part of Array.from(parts)) {
@@ -100,6 +152,33 @@ export function documentPartRoot(ooxml) {
         if (xmlData) return xmlData;
     }
     return doc.documentElement || null;
+}
+
+/**
+ * Parses OOXML and returns the root element to extract from: the
+ * /word/document.xml part when the pkg:package wrapper is present (sibling
+ * parts such as comments.xml also carry w:t and would pollute the result),
+ * otherwise the document element itself.
+ *
+ * @param {string} ooxml
+ * @param {{sliceParts?: boolean, includeRelsIfHyperlink?: boolean}} [options]
+ * @returns {Element|null} null when the input is missing or unparseable
+ */
+export function documentPartRoot(ooxml, { sliceParts = false, includeRelsIfHyperlink = false } = {}) {
+    if (!ooxml || typeof ooxml !== 'string') return null;
+    if (sliceParts) {
+        const sliced = sliceDocumentPackage(ooxml, includeRelsIfHyperlink);
+        if (sliced) {
+            const slicedDoc = parseXmlDocument(sliced);
+            if (slicedDoc) {
+                const slicedRoot = extractDocumentRoot(slicedDoc);
+                if (slicedRoot && slicedRoot !== slicedDoc.documentElement) return slicedRoot;
+            }
+        }
+    }
+    const doc = parseXmlDocument(ooxml);
+    if (!doc) return null;
+    return extractDocumentRoot(doc);
 }
 
 /**
@@ -125,7 +204,7 @@ function bodyOrRoot(root) {
  *   cannot be parsed — callers fall back to the Word.js text property then
  */
 export function extractFinalTextFromOoxml(ooxml) {
-    const root = documentPartRoot(ooxml);
+    const root = documentPartRoot(ooxml, { sliceParts: true });
     if (!root) return null;
     return visibleText(root);
 }
@@ -142,7 +221,7 @@ export function extractFinalTextFromOoxml(ooxml) {
  *   null when the OOXML cannot be parsed
  */
 export function extractTopLevelParagraphTexts(ooxml) {
-    const root = documentPartRoot(ooxml);
+    const root = documentPartRoot(ooxml, { sliceParts: true });
     if (!root) return null;
     const body = bodyOrRoot(root);
     /** @type {Element[]} */

@@ -21,7 +21,7 @@ const ON_OFF_PROPERTIES = new Set(['b', 'bCs', 'i', 'iCs', 'caps', 'smallCaps', 
  * @returns {string|null}
  */
 export function paragraphStructureFingerprint(ooxml) {
-    const root = documentPartRoot(ooxml);
+    const root = documentPartRoot(ooxml, { sliceParts: true });
     if (!root) return null;
     const paragraphs = root.namespaceURI === W_NS && root.localName === 'p'
         ? [root] : Array.from(root.getElementsByTagNameNS(W_NS, 'p'));
@@ -31,14 +31,13 @@ export function paragraphStructureFingerprint(ooxml) {
 }
 
 /**
- * Compare formatting CONTENT, independent of Word's range-export layout.
- * The export's trailing body sectPr is a document container, outside the
- * range's paragraphs; actual section breaks inside pPr remain significant.
- * Same-format text runs may split at bookmarks/proofing boundaries without
- * changing a character's formatting. Do not relax the prose-edit comparator.
+ * Compare formatting CONTENT from an already-parsed DOM root or body element,
+ * avoiding a redundant DOMParser pass when the caller already parsed the XML.
+ *
+ * @param {Element|null} root
+ * @returns {string|null}
  */
-export function rangeStructureFingerprint(ooxml) {
-    const root = documentPartRoot(ooxml);
+export function rangeStructureFingerprintFromRoot(root) {
     if (!root) return null;
     const body = root.namespaceURI === W_NS && root.localName === 'body'
         ? root : root.getElementsByTagNameNS(W_NS, 'body')[0];
@@ -49,6 +48,34 @@ export function rangeStructureFingerprint(ooxml) {
     return JSON.stringify(nodes.map((node) => formatNode(stableNode(node))).filter(Boolean));
 }
 
+/**
+ * Compare formatting CONTENT, independent of Word's range-export layout.
+ * The export's trailing body sectPr is a document container, outside the
+ * range's paragraphs; actual section breaks inside pPr remain significant.
+ * Same-format text runs may split at bookmarks/proofing boundaries without
+ * changing a character's formatting. Do not relax the prose-edit comparator.
+ */
+export function rangeStructureFingerprint(ooxml) {
+    const root = documentPartRoot(ooxml, { sliceParts: true });
+    if (!root) return null;
+    return rangeStructureFingerprintFromRoot(root);
+}
+
+/**
+ * Fingerprint a single inline element (equation, field, hyperlink, symbol)
+ * directly from its already-parsed DOM node, matching
+ * `rangeStructureFingerprint('<w:p xmlns:w="...">' + serialize(element) + '</w:p>')`
+ * without re-serializing or re-parsing XML.
+ *
+ * @param {Element} element
+ * @returns {string}
+ */
+export function inlineElementFingerprint(element) {
+    const child = stableNode(element);
+    const pNode = formatNode([W_NS, 'p', [], child ? [child] : []]);
+    return JSON.stringify(pNode ? [pNode] : []);
+}
+
 /** Compare one already parsed body element, including its paragraph and run formatting. */
 export function bodyElementFingerprint(element) {
     return JSON.stringify(formatNode(stableNode(element)));
@@ -56,16 +83,50 @@ export function bodyElementFingerprint(element) {
 
 function isNode(node, name) { return Array.isArray(node) && node[0] === W_NS && node[1] === name; }
 
+function compareAttrTuples(a, b) {
+    if (a[0] !== b[0]) return a[0] < b[0] ? -1 : 1;
+    if (a[1] !== b[1]) return a[1] < b[1] ? -1 : 1;
+    return a[2] === b[2] ? 0 : (a[2] < b[2] ? -1 : 1);
+}
+
+function compareNodeTag(a, b) {
+    if (a[0] !== b[0]) return a[0] < b[0] ? -1 : 1;
+    return a[1] === b[1] ? 0 : (a[1] < b[1] ? -1 : 1);
+}
+
+function hasPrChange(node) {
+    if (!Array.isArray(node) || node[0] === 'text') return false;
+    if (typeof node[1] === 'string' && node[1].includes('PrChange')) return true;
+    const children = node[3];
+    if (Array.isArray(children)) {
+        for (let i = 0; i < children.length; i++) {
+            if (hasPrChange(children[i])) return true;
+        }
+    }
+    return false;
+}
+
 /** Only plain text runs merge; fields, drawings, references and revisions keep boundaries. */
 function plainRun(node) {
     if (!isNode(node, 'r')) return null;
-    const properties = node[3].find((child) => isNode(child, 'rPr'));
-    if (properties && JSON.stringify(properties).includes('PrChange')) return null;
-    const content = node[3].filter((child) => !isNode(child, 'rPr'));
-    if (!content.every((child) => isNode(child, 't') && !child[2].length
-        && child[3].every((text) => text[0] === 'text'))) return null;
-    return { key: JSON.stringify([node[2], properties || null]), properties,
-        text: content.flatMap((child) => child[3]).map((text) => text[1]).join('') };
+    const children = node[3];
+    let properties = null;
+    let text = '';
+    for (let i = 0; i < children.length; i++) {
+        const child = children[i];
+        if (!properties && isNode(child, 'rPr')) {
+            if (hasPrChange(child)) return null;
+            properties = child;
+            continue;
+        }
+        if (!isNode(child, 't') || child[2].length) return null;
+        const tChildren = child[3];
+        for (let j = 0; j < tChildren.length; j++) {
+            if (tChildren[j][0] !== 'text') return null;
+            text += tChildren[j][1];
+        }
+    }
+    return { key: JSON.stringify([node[2], properties || null]), properties, text };
 }
 
 function formatNode(node) {
@@ -77,32 +138,48 @@ function formatNode(node) {
         if (['true', '1', 'on', 'false', '0', 'off'].includes(value)) {
             attrs = [...attrs.filter((attr) => !(attr[0] === W_NS && attr[1] === 'val')),
                 [W_NS, 'val', ['true', '1', 'on'].includes(value) ? 'true' : 'false']]
-                .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+                .sort(compareAttrTuples);
         }
     }
-    let normalized = children.map(formatNode).filter(Boolean);
-    if (namespace === W_NS && ['rPr', 'pPr'].includes(name)) {
+    const normalized = [];
+    for (let i = 0; i < children.length; i++) {
+        const formatted = formatNode(children[i]);
+        if (formatted) normalized.push(formatted);
+    }
+    if (namespace === W_NS && (name === 'rPr' || name === 'pPr')) {
         if (!attrs.length && !normalized.length) return null;
         // Distinct properties are unordered. Stable sort preserves duplicates,
         // so conflicting repeated properties cannot silently change precedence.
-        normalized.sort((a, b) => JSON.stringify(a.slice(0, 2)).localeCompare(JSON.stringify(b.slice(0, 2))));
+        normalized.sort(compareNodeTag);
     }
     const combined = [];
-    for (const child of normalized) {
+    let priorRun = null;
+    for (let i = 0; i < normalized.length; i++) {
+        const child = normalized[i];
         const run = plainRun(child);
         if (run && !run.text) continue; // empty export runs carry no characters
         const previous = combined[combined.length - 1];
-        const priorRun = plainRun(previous);
-        if (run && priorRun?.key === run.key) {
+        if (run && priorRun && priorRun.key === run.key) {
+            const mergedText = priorRun.text + run.text;
+            priorRun.text = mergedText;
             previous[3] = [...(run.properties ? [run.properties] : []),
-                [W_NS, 't', [], [['text', priorRun.text + run.text]]]];
+                [W_NS, 't', [], [['text', mergedText]]]];
         } else if (isNode(child, 't') && isNode(previous, 't') && !child[2].length && !previous[2].length
             && child[3].every((text) => text[0] === 'text') && previous[3].every((text) => text[0] === 'text')) {
-            previous[3] = [['text', [...previous[3], ...child[3]].map((text) => text[1]).join('')]];
-        } else combined.push(child);
+            let merged = '';
+            for (const item of previous[3]) merged += item[1];
+            for (const item of child[3]) merged += item[1];
+            previous[3] = [['text', merged]];
+            priorRun = null;
+        } else {
+            combined.push(child);
+            priorRun = run;
+        }
     }
     if (namespace === W_NS && name === 't' && combined.every((text) => text[0] === 'text')) {
-        return [namespace, name, attrs, [['text', combined.map((text) => text[1]).join('')]]];
+        let merged = '';
+        for (const item of combined) merged += item[1];
+        return [namespace, name, attrs, [['text', merged]]];
     }
     return [namespace, name, attrs, combined];
 }
@@ -162,7 +239,7 @@ function stableNode(node) {
         if (attr.namespaceURI === W14_NS && ['paraId', 'textId'].includes(attr.localName)) return false;
         return true;
     }).map((attr) => [attr.namespaceURI || '', attr.localName, attr.value])
-        .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+        .sort(compareAttrTuples);
     return [element.namespaceURI || '', element.localName, attrs,
         Array.from(element.childNodes).map(stableNode).filter((child) => child !== null)];
 }

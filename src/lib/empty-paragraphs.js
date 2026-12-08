@@ -43,7 +43,7 @@ const SAFE_ELEMENTS = new Set([
  */
 export function inspectEmptyParagraphXml(ooxml) {
     const blocked = (reason, element) => ({ deletable: false, reason, ...(element ? { element } : {}) });
-    const root = documentPartRoot(ooxml);
+    const root = documentPartRoot(ooxml, { sliceParts: true });
     if (!root) return blocked('invalid XML');
     const paragraphs = root.namespaceURI === W_NS && root.localName === 'p'
         ? [root] : Array.from(root.getElementsByTagNameNS(W_NS, 'p'));
