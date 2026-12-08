@@ -1,4 +1,25 @@
 import { extractJsonObject } from './json-utils.js';
+import { getModelCapabilities, getLightweightThinkingLevel } from './model-capabilities.js';
+
+/** Timeout for lightweight writing-settings classification calls (ms). */
+export const WRITING_DETECTION_TIMEOUT_MS = 45000;
+
+/**
+ * Returns a backend config tuned for fast writing-settings classification:
+ * no retries and the lightest safe thinking level supported by the model.
+ *
+ * @param {object} backend
+ * @returns {object}
+ */
+export function writingDetectionBackend(backend) {
+    const config = backend && typeof backend === 'object' ? backend : {};
+    const capabilities = getModelCapabilities(config.provider, config.model);
+    return {
+        ...config,
+        maxRetries: 0,
+        thinkingLevel: getLightweightThinkingLevel(capabilities, config.thinkingLevel),
+    };
+}
 
 export const WRITING_OPTIONS = Object.freeze({
     type: Object.freeze({

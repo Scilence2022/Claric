@@ -501,3 +501,46 @@ test('a pre-1.4 host refuses tracked writes even though office.js defines the tr
     delete global.Office;
   }
 });
+
+test('re-anchoring logs structural difference when text matches but OOXML fingerprint changed', async () => {
+  nativeDocument(['Table 3. Caption.']);
+  const log = jest.fn();
+  const result = await applyChunkResults(
+    [{ chunkId: 'chunk-7', status: 'fulfilled', amendment: 'Table 3. Updated caption.',
+      chunk: { id: 'chunk-7', paragraphs: [{ text: 'Table 3. Caption.', revisionFingerprint: '["stale-structure"]' }] } }],
+    new Map([['chunk-7', '_section']]),
+    { trackChangesEnabled: true, log, chunkRevisionFingerprints: new Map([['chunk-7', ['["stale-structure"]']]]) }
+  );
+  expect(result).toMatchObject({ amendmentsApplied: 0, failedChunkIds: ['chunk-7'] });
+  expect(log).toHaveBeenCalledWith(expect.stringMatching(/text matched at paragraphs 1-1.*structure changed/), 'warning');
+  expect(applyTokenMapStrategy).not.toHaveBeenCalled();
+});
+
+test('re-anchoring skips a duplicate-text prefix whose fingerprint mismatches and anchors on the matching copy', async () => {
+  const document = nativeDocument(['Repeated heading.', 'Repeated heading.']);
+  // Make paragraph 0 bold while paragraph 1 keeps the plain staged fingerprint.
+  const plainXml = document.paragraphs[1].getOoxml().value;
+  document.paragraphs[0].getOoxml.mockImplementation(() => ({
+    value: plainXml.replace('<w:r>', '<w:r><w:rPr><w:b/></w:rPr>'),
+  }));
+  const { rangeStructureFingerprint } = require('../src/lib/ooxml-fingerprint.js');
+  const plainFingerprint = rangeStructureFingerprint(plainXml);
+  // Narrowing a drifted range calls getRange('Start').expandTo(getRange('Content'));
+  // provide a narrowed range pointing at paragraph 1.
+  const narrowed = {
+    text: 'Repeated heading.',
+    load: jest.fn(),
+    paragraphs: { items: [document.paragraphs[1]], load: jest.fn() },
+  };
+  document.paragraphs[1].getRange.mockImplementation((loc) => (loc === 'Start'
+    ? { expandTo: jest.fn(() => narrowed) } : document.contentRanges[1]));
+  const result = await applyChunkResults(
+    [{ chunkId: 'section', status: 'fulfilled', amendment: 'Updated heading.',
+      chunk: { id: 'section', paragraphs: [{ text: 'Repeated heading.', revisionFingerprint: plainFingerprint }] } }],
+    new Map([['section', '_section']]),
+    { trackChangesEnabled: true, log: jest.fn(), chunkRevisionFingerprints: new Map([['section', [plainFingerprint]]]) }
+  );
+  expect(result).toMatchObject({ amendmentsApplied: 1, errors: [] });
+  expect(document.states[0].text).toBe('Repeated heading.');
+  expect(document.states[1].text).toBe('Updated heading.');
+});

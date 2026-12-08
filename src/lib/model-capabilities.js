@@ -840,6 +840,29 @@ export function resolveThinkingLevel(capabilities, value) {
     return profile.options[0].value;
 }
 
+const LIGHTWEIGHT_LEVEL_PREFERENCE = Object.freeze(['off', 'none', 'minimal', 'low']);
+
+/**
+ * Selects the lightest safe thinking level for short auxiliary classification
+ * calls (such as document-type detection) so heavy reasoning settings do not
+ * stall or time out before the main task starts. Leaves `default` untouched on
+ * generic/unknown profiles so non-reasoning endpoints never receive an
+ * unexpected `reasoning_effort` field.
+ *
+ * @param {object} capabilities - Result from getModelCapabilities
+ * @param {string} value - Persisted or UI thinking value
+ * @returns {string}
+ */
+export function getLightweightThinkingLevel(capabilities, value) {
+    const profile = capabilities && Array.isArray(capabilities.options) ? capabilities : GENERIC_PROFILE;
+    const requested = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    const resolved = resolveThinkingLevel(profile, value);
+    if (profile.protocol === 'none') return resolved;
+    if (profile.protocol === 'generic' && (!requested || requested === 'default')) return 'default';
+    const lightest = LIGHTWEIGHT_LEVEL_PREFERENCE.find((level) => hasOption(profile, level));
+    return lightest || resolved;
+}
+
 /**
  * Maps a canonical level to documented request fields for a capability profile.
  * Temperature is handled separately because support can depend on the level.

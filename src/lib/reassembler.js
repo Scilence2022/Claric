@@ -25,6 +25,7 @@ import { queueRevisionRead, resolveRevisionRead, RevisionSafetyError, verifyMuta
 import { validateWhitespaceCleanup } from './whitespace-cleanup.js';
 import { tryRevisionDiff } from './word-diff/revision-diff-loader.js';
 import { NATIVE_PARAGRAPH_BATCH_SIZE, readNativeParagraphs } from './native-paragraph-reader.js';
+import { rangeFingerprintDifference } from './ooxml-fingerprint.js';
 
 /**
  * Thrown when an LLM amendment fails the content-length sanity check (the
@@ -508,7 +509,7 @@ export async function bookmarkChunkRanges(chunks, { signal } = {}) {
       }
 
       const startRange = startPara.getRange('Start');
-      const endRange = endPara.getRange('End');
+      const endRange = endPara.getRange('Content');
       const fullRange = startRange.expandTo(endRange);
 
       const bookmarkName = _generateChunkBookmarkName(i);
@@ -518,6 +519,34 @@ export async function bookmarkChunkRanges(chunks, { signal } = {}) {
     }
 
     await context.sync();
+
+    // Word can alter a boundary paragraph's OOXML serialization when inserting
+    // a bookmark (e.g. splitting an existing revision run at the boundary).
+    // Refresh boundary fingerprints immediately after bookmarking so live
+    // re-anchoring does not mistake bookmark-induced XML shifts for user edits.
+    const hasBoundaryFingerprints = chunks.some((chunk) => Array.isArray(chunk.paragraphs) && chunk.paragraphs.length > 0
+      && (chunk.paragraphs[0].revisionFingerprint || chunk.paragraphs[chunk.paragraphs.length - 1].revisionFingerprint));
+    if (hasBoundaryFingerprints) {
+      const postRecords = await readNativeParagraphs(context, [...boundaryParagraphs.values()], { indexes, signal });
+      const postStates = new Map(indexes.map((index, offset) => [index, postRecords[offset].revisionState]));
+      for (const chunk of chunks) {
+        if (!Array.isArray(chunk.paragraphs) || chunk.paragraphs.length === 0) continue;
+        const first = chunk.paragraphs[0];
+        const last = chunk.paragraphs[chunk.paragraphs.length - 1];
+        const postStart = postStates.get(chunk.startIndex);
+        const postEnd = postStates.get(chunk.endIndex);
+        if ((postStart?.text || '').trim() !== (first.text || '').trim()
+            || (postEnd?.text || '').trim() !== (last.text || '').trim()) {
+          throw new Error('Document changed while staging chunk bookmarks. Re-run the instruction.');
+        }
+        if (first.revisionFingerprint && postStart?.fingerprint) {
+          first.revisionFingerprint = postStart.fingerprint;
+        }
+        if (last.revisionFingerprint && postEnd?.fingerprint) {
+          last.revisionFingerprint = postEnd.fingerprint;
+        }
+      }
+    }
   });
 
   return bookmarkMap;
@@ -573,12 +602,12 @@ export async function reapOrphanChunkBookmarks(log = () => {}) {
  *   contiguous match exists
  * @private
  */
-function _findAnchorWindow(currentTexts, storedTexts) {
+function _findAnchorWindow(currentTexts, storedTexts, startOffset = 0) {
   const stored = storedTexts.map((t) => (t || '').trim());
   const current = currentTexts.map((t) => (t || '').trim());
-  if (stored.length === 0 || stored.length > current.length) return null;
+  if (stored.length === 0 || startOffset < 0 || startOffset + stored.length > current.length) return null;
 
-  for (let start = 0; start + stored.length <= current.length; start++) {
+  for (let start = startOffset; start + stored.length <= current.length; start++) {
     let match = true;
     for (let k = 0; k < stored.length; k++) {
       if (current[start + k] !== stored[k]) {
@@ -697,10 +726,42 @@ async function _reanchorChunkRange(context, range, storedTexts, log, fingerprint
     }
   });
 
-  const window = _findAnchorWindow(currentTexts, storedTexts);
-  if (!window) return null;
-  if (fingerprints.some((fingerprint, i) => fingerprint
-      && revisionStates[nonEmptyIdx[window.start + i]]?.fingerprint !== fingerprint)) return null;
+  let window = null;
+  let firstTextWindow = null;
+  let fingerprintMismatch = '';
+  for (let searchFrom = 0; ; ) {
+    const candidate = _findAnchorWindow(currentTexts, storedTexts, searchFrom);
+    if (!candidate) break;
+    if (!firstTextWindow) firstTextWindow = candidate;
+    const badIndex = fingerprints.findIndex((fingerprint, i) => fingerprint
+      && revisionStates[nonEmptyIdx[candidate.start + i]]?.fingerprint !== fingerprint);
+    if (badIndex === -1) {
+      window = candidate;
+      break;
+    }
+    if (!fingerprintMismatch) {
+      const diff = rangeFingerprintDifference(
+        fingerprints[badIndex],
+        revisionStates[nonEmptyIdx[candidate.start + badIndex]]?.fingerprint
+      );
+      fingerprintMismatch = `paragraph ${badIndex + 1} structure changed (${diff || 'fingerprint mismatch'})`;
+    }
+    searchFrom = candidate.start + 1;
+  }
+  if (!window) {
+    if (firstTextWindow) {
+      log(
+        `Re-anchor: text matched at paragraphs ${firstTextWindow.start + 1}-${firstTextWindow.end} of ${currentTexts.length}, but ${fingerprintMismatch}`,
+        'warning'
+      );
+    } else {
+      log(
+        `Re-anchor: expected ${storedTexts.length} contiguous paragraph(s), found ${currentTexts.length} non-empty paragraph(s) in staged range`,
+        'warning'
+      );
+    }
+    return null;
+  }
 
   const startItemIdx = nonEmptyIdx[window.start];
   const endItemIdx = nonEmptyIdx[window.end - 1];
@@ -713,7 +774,7 @@ async function _reanchorChunkRange(context, range, storedTexts, log, fingerprint
     'info'
   );
   const startRange = paraItems[startItemIdx].getRange('Start');
-  const endRange = paraItems[endItemIdx].getRange('End');
+  const endRange = paraItems[endItemIdx].getRange('Content');
   const narrowed = startRange.expandTo(endRange);
   // The narrowed range's own paragraph list and its text (for the range-level
   // fallback) in one batched read, then the items' texts + tables in another.
