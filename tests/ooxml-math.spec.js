@@ -188,7 +188,7 @@ const hyperlinkPackage = (relationship = target) => `<pkg:package xmlns:pkg="htt
     + `<Relationship Id="rId7" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${relationship}" TargetMode="External"/>`
     + '</Relationships></pkg:xmlData></pkg:part></pkg:package>';
 
-test.each(['', ' \\h', ' \\h\u0001'])('native hyperlink field codes require a matching document relationship, switch=%s', (switches) => {
+test.each(['', '\u0001', ' \\h', ' \\h\u0001'])('native hyperlink field codes require a matching document relationship, switch=%s', (switches) => {
     const state = revisionTextState(hyperlinkPackage());
     const native = `See \u0013HYPERLINK "${target}"${switches}\u0014dataset\u0015 here.`;
     expect(projectNativeText(state, native).text).toBe('See dataset here.');
@@ -203,9 +203,9 @@ test.each(['', ' \\h', ' \\h\u0001'])('native hyperlink field codes require a ma
     expect(projectNativeText(unrelated, native)).toBeNull();
 });
 
-test('Mac hyperlink control read-back requires fresh relationship and result evidence', async () => {
+test.each(['\u0001', ' \\h\u0001'])('Mac and PC hyperlink control read-back requires fresh relationship and result evidence, switch=%s', async (switches) => {
     let xml = hyperlinkPackage();
-    let native = `See \u0013HYPERLINK "${target}" \\h\u0001\u0014dataset\u0015 here.`;
+    let native = `See \u0013HYPERLINK "${target}"${switches}\u0014dataset\u0015 here.`;
     const range = { getReviewedText: () => ({ value: native }), getOoxml: () => ({ value: xml }) };
     const context = { sync: async () => {} };
     const expected = 'See dataset here.';
@@ -214,8 +214,8 @@ test('Mac hyperlink control read-back requires fresh relationship and result evi
     await expect(verifyMutationText(context, range, expected, { paragraph: true })).rejects.toThrow(/read-back differs/);
     xml = hyperlinkPackage();
     for (const changed of [native.replace('dataset', 'changed'), native.replace(' here.', ' elsewhere.'),
-        native.replace('\\h\u0001', '\\h\u0002'), native.replace('\\h\u0001', '\\x\u0001'),
-        native.replace('\\h\u0001', '\\h\u0001\u0001'), native.replace('dataset', 'data\u0001set')]) {
+        native.replace('\u0001', '\u0002'), native.replace(switches, ' \\x\u0001'),
+        native.replace('\u0001', '\u0001\u0001'), native.replace('dataset', 'data\u0001set')]) {
         const state = revisionTextState(xml);
         expect(projectNativeText(state, changed)).toBeNull();
     }

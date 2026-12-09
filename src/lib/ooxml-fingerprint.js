@@ -12,8 +12,8 @@ const ON_OFF_PROPERTIES = new Set(['b', 'bCs', 'i', 'iCs', 'caps', 'smallCaps', 
 /**
  * Compares a paragraph's content and formatting across independent Word.js
  * reads. getOoxml() includes package parts and Word-generated proofing,
- * layout, bookmark and revision-session identifiers which can change without
- * an edit to the paragraph. Keep every other element and attribute so real
+ * layout, bookmark, placeholder-reference and revision-session identifiers
+ * which can change without an edit to the paragraph. Keep every other element and attribute so real
  * text, formatting, revisions and protected structure still invalidate an
  * edit anchor. Null means the range cannot be verified as one paragraph.
  *
@@ -237,6 +237,9 @@ function stableNode(node) {
         if (attr.namespaceURI === XML_NS && attr.localName === 'space') return false;
         if (attr.namespaceURI === W_NS && attr.localName.startsWith('rsid')) return false;
         if (attr.namespaceURI === W14_NS && ['paraId', 'textId'].includes(attr.localName)) return false;
+        if (attr.namespaceURI === W_NS && attr.localName === 'val'
+            && element.namespaceURI === W_NS && element.localName === 'docPart'
+            && element.parentElement?.namespaceURI === W_NS && element.parentElement?.localName === 'placeholder') return false;
         return true;
     }).map((attr) => [attr.namespaceURI || '', attr.localName, attr.value])
         .sort(compareAttrTuples);

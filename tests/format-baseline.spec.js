@@ -49,6 +49,22 @@ test.each([
     expect(fingerprint(xml(changed))).not.toBe(fingerprint(xml(paragraph(run('Example body')))));
 });
 
+test('content-control placeholder reference updates do not invalidate an unchanged paragraph', () => {
+    const fragment = (property) => xml('<w:sdt><w:sdtPr>' + property + '</w:sdtPr><w:sdtContent>'
+        + paragraph(run('Example body')) + '</w:sdtContent></w:sdt>');
+    const inlineFragment = (property) => xml(paragraph('<w:sdt><w:sdtPr>' + property + '</w:sdtPr><w:sdtContent>'
+        + run('Example body') + '</w:sdtContent></w:sdt>'));
+    const placeholder = (value) => `<w:placeholder><w:docPart w:val="${value}"/></w:placeholder>`;
+    expect(fingerprint(fragment(placeholder('Placeholder-1'))))
+        .toBe(fingerprint(fragment(placeholder('Placeholder-2'))));
+    expect(paragraphStructureFingerprint(inlineFragment(placeholder('Placeholder-1'))))
+        .toBe(paragraphStructureFingerprint(inlineFragment(placeholder('Placeholder-2'))));
+    expect(fingerprint(fragment('<w:docPartObj><w:docPartGallery w:val="Bibliography"/></w:docPartObj>')))
+        .not.toBe(fingerprint(fragment('<w:docPartObj><w:docPartGallery w:val="Table of Contents"/></w:docPartObj>')));
+    expect(fingerprint(fragment('<w:docPart w:val="Part-1"/>')))
+        .not.toBe(fingerprint(fragment('<w:docPart w:val="Part-2"/>')));
+});
+
 test('moving bold between characters is detected even with identical text and mixed overall font', () => {
     expect(fingerprint(xml(paragraph(run('Example ', '<w:b/>') + run('body')))))
         .not.toBe(fingerprint(xml(paragraph(run('Example ') + run('body', '<w:b/>')))));
