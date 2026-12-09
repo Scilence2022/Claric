@@ -212,6 +212,10 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
     const linkedTargets = [];
     const inlineObjects = [];
     const rememberInline = (element) => inlineObjects.push(inlineElementFingerprint(element));
+    /** @type {Element[]} */
+    const inlineSdtCandidates = [];
+    /** @type {Set<Element>} */
+    const verifiedInlineSdts = new Set();
     // Word's reviewed text may serialize a w:hyperlink as a HYPERLINK field.
     // Resolve only this document's relationship part, never a guessed URL or
     // a same-ID relationship belonging to an image/header/other part.
@@ -245,7 +249,8 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
         if (PROTECTED.has(name) || (name === 'del' && ['rPr', 'pPr'].includes(parent))
             || (['ins', 'del'].includes(name) && ['trPr', 'tcPr'].includes(parent))) {
             protectedStructure = true;
-            if (!['fldChar', 'fldSimple'].includes(name)) nonFieldProtection = true;
+            if (name === 'sdt' && isInlineSdt(element, body)) inlineSdtCandidates.push(element);
+            else if (!['fldChar', 'fldSimple'].includes(name)) nonFieldProtection = true;
         }
     }
     function walk(element) {
@@ -289,10 +294,12 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
             const start = text.length;
             boundary = true;
             if (instruction) nativeTokens.push({ text: '', code: '\u0013' + instruction + '\u0014',
-                // Mac reviewed text can put U+0001 immediately after \\h.
-                // Match only this captured HYPERLINK form with the exact XML
+                // Mac and Windows reviewed text can put U+0001 at the end of
+                // the HYPERLINK instruction (with or without \\h). Match only
+                // these captured HYPERLINK forms with the exact XML
                 // target/anchor; never strip controls from arbitrary fields.
-                codeAlternatives: ['\u0013' + instruction.trimEnd() + ' \\h \u0014',
+                codeAlternatives: ['\u0013' + instruction.trimEnd() + '\u0001\u0014',
+                    '\u0013' + instruction.trimEnd() + ' \\h \u0014',
                     '\u0013' + instruction.trimEnd() + ' \\h\u0001\u0014'], optional: true, linkStart: true });
             for (const child of Array.from(element.children)) walk(child);
             if (instruction) nativeTokens.push({ text: '', code: '\u0015', optional: true, linkEnd: true });
@@ -328,7 +335,26 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
             nativeTokens.push({ text: '', code: element.textContent || '' });
             return;
         }
-        if (['pPr', 'rPr', 'proofErr', 'drawing', 'object', 'pict'].includes(name)) return;
+        if (name === 'sdt') {
+            const inline = isInlineSdt(element, body);
+            if (inline) rememberInline(element);
+            const start = text.length;
+            boundary = true;
+            for (const child of Array.from(element.children)) walk(child);
+            if (inline) {
+                if (text.length > start) {
+                    while (protectedSpans.length && protectedSpans[protectedSpans.length - 1].start >= start
+                        && protectedSpans[protectedSpans.length - 1].end <= text.length) protectedSpans.pop();
+                    protectedSpans.push({ start, end: text.length });
+                    verifiedInlineSdts.add(element);
+                } else {
+                    nonFieldProtection = true;
+                }
+            }
+            boundary = true;
+            return;
+        }
+        if (['pPr', 'rPr', 'sdtPr', 'sdtEndPr', 'proofErr', 'drawing', 'object', 'pict'].includes(name)) return;
         if (name === 'p') {
             if (paragraphCount++) { text += '\n'; nativeTokens.push({ text: '\n' }); boundary = true; }
         }
@@ -356,6 +382,7 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
     // pkg:xmlData is a wrapper, not a Word element.
     if (body.namespaceURI === W) walk(body);
     else for (const child of Array.from(body.children)) walk(child);
+    if (inlineSdtCandidates.some((sdt) => !verifiedInlineSdts.has(sdt))) nonFieldProtection = true;
     for (const start of fields) protectedSpans.push({ start, end: text.length });
     // TOC titles and page numbers are generated field results, including
     // entries whose paragraph export omits the outer multi-paragraph field.
@@ -371,6 +398,16 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
             && hasHiddenContent ? deletedRuns : null,
         protectedSpans, fieldOnlyProtection: protectedStructure && !nonFieldProtection,
         fingerprint: structure && linkedTargets.length ? JSON.stringify([structure, linkedTargets]) : structure };
+}
+
+function isInlineSdt(element, root) {
+    let insideParagraph = false;
+    for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+        if (parent.namespaceURI === W && parent.localName === 'p') { insideParagraph = true; break; }
+        if (parent === root) break;
+    }
+    if (!insideParagraph) return false;
+    return ['p', 'tbl', 'tr', 'tc', 'sectPr'].every((tag) => element.getElementsByTagNameNS(W, tag).length === 0);
 }
 
 function emptyExportParagraph(paragraph, allowEmptyRevisionMarkers = false) {

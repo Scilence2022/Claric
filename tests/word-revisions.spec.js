@@ -231,6 +231,46 @@ test('complex EndNote-style fields and nested links expose immutable visible spa
     expect(revisionTextState(partial).protectedSpans).toEqual([{ start: 0, end: 23 }]);
 });
 
+test('inline content controls expose immutable protected spans while block, empty, deleted or drawing controls stay read-only', () => {
+    const inlineSdt = (placeholderVal, inner = '<w:r><w:t>1–8</w:t></w:r>') => wrap(
+        `<w:p><w:r><w:t>Longevity</w:t></w:r><w:sdt><w:sdtPr><w:id w:val="42"/>`
+        + `<w:placeholder><w:docPart w:val="${placeholderVal}"/></w:placeholder></w:sdtPr>`
+        + `<w:sdtContent>${inner}</w:sdtContent></w:sdt><w:r><w:t>.</w:t></w:r></w:p>`);
+    const plain = revisionTextState(inlineSdt('Placeholder-1'));
+    const updatedPlaceholder = revisionTextState(inlineSdt('Placeholder-2'));
+    expect(plain).toMatchObject({
+        text: 'Longevity1–8.', protectedStructure: true, fieldOnlyProtection: true,
+        protectedSpans: [{ start: 9, end: 12 }],
+    });
+    expect(plain.inlineFingerprint).toBeTruthy();
+    expect(updatedPlaceholder.inlineFingerprint).toBe(plain.inlineFingerprint);
+    expect(revisionTextState(inlineSdt('Placeholder-1', '<w:r><w:t>1–9</w:t></w:r>')).inlineFingerprint)
+        .not.toBe(plain.inlineFingerprint);
+
+    // Inline SDT wrapping a citation field merges to one protected span and preserves field codes.
+    const citationField = '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        + '<w:r><w:instrText> ADDIN ZOTERO_ITEM </w:instrText></w:r>'
+        + '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        + '<w:r><w:t>1–8</w:t></w:r>'
+        + '<w:r><w:fldChar w:fldCharType="end"/></w:r>';
+    const citationState = revisionTextState(inlineSdt('Placeholder-1', citationField));
+    expect(citationState).toMatchObject({
+        text: 'Longevity1–8.', protectedStructure: true, fieldOnlyProtection: true,
+        protectedSpans: [{ start: 9, end: 12 }],
+    });
+    expect(projectNativeText(citationState, 'Longevity\u0013 ADDIN ZOTERO_ITEM \u00141–8\u0015.').text).toBe('Longevity1–8.');
+
+    // Block-level, empty, deleted, or drawing-bearing SDTs must remain non-editable.
+    for (const nonEditable of [
+        wrap('<w:sdt><w:sdtPr><w:id w:val="1"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>Block control.</w:t></w:r></w:p></w:sdtContent></w:sdt>'),
+        wrap('<w:p><w:r><w:t>Before</w:t></w:r><w:sdt><w:sdtPr/><w:sdtContent/></w:sdt><w:r><w:t> after.</w:t></w:r></w:p>'),
+        wrap('<w:p><w:r><w:t>Before</w:t></w:r><w:del><w:sdt><w:sdtContent><w:r><w:delText>1–8</w:delText></w:r></w:sdtContent></w:sdt></w:del><w:r><w:t>.</w:t></w:r></w:p>'),
+        inlineSdt('Placeholder-1', '<w:r><w:drawing/><w:t>1–8</w:t></w:r>'),
+    ]) {
+        expect(revisionTextState(nonEditable)).toMatchObject({ protectedStructure: true, fieldOnlyProtection: false });
+    }
+});
+
 test('native manual and page break representations verify without ignoring meaningful character differences', async () => {
     const context = { sync: async () => {} };
     const range = { getReviewedText: () => ({ value: 'First\u000bSecond\u000cThird' }) };

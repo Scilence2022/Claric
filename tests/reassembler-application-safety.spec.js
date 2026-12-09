@@ -516,6 +516,76 @@ test('re-anchoring logs structural difference when text matches but OOXML finger
   expect(applyTokenMapStrategy).not.toHaveBeenCalled();
 });
 
+test('re-anchoring tolerates Word-updated placeholder metadata when text and formatting are unchanged', async () => {
+  const source = ['Protected reference.', 'Table 3. Caption.'];
+  const document = nativeDocument(source);
+  const withPlaceholder = (value) => paragraphXml(source[0])
+    .replace('<w:r>', `<w:sdt><w:sdtPr><w:placeholder><w:docPart w:val="${value}"/></w:placeholder></w:sdtPr><w:sdtContent><w:r>`)
+    .replace('</w:r>', '</w:r></w:sdtContent></w:sdt>');
+  const { rangeStructureFingerprint } = require('../src/lib/ooxml-fingerprint.js');
+  const stagedFingerprints = [rangeStructureFingerprint(withPlaceholder('Placeholder-1')),
+    rangeStructureFingerprint(paragraphXml(source[1]))];
+  const currentXml = withPlaceholder('Placeholder-2');
+  document.paragraphs[0].getOoxml.mockReturnValue({ value: currentXml });
+  document.contentRanges[0].getOoxml.mockReturnValue({ value: currentXml });
+
+  const result = await applyChunkResults(
+    [{ chunkId: 'section', status: 'fulfilled', amendment: 'Protected reference.\nTable 3. Updated caption.',
+      chunk: { id: 'section', paragraphs: source.map((text, index) => ({ text, revisionFingerprint: stagedFingerprints[index] })) } }],
+    new Map([['section', '_section']]),
+    { trackChangesEnabled: true, log: jest.fn(), chunkRevisionFingerprints: new Map([['section', stagedFingerprints]]) }
+  );
+
+  expect(result).toMatchObject({ amendmentsApplied: 1, failedChunkIds: [], errors: [] });
+  expect(document.states.map((state) => state.text)).toEqual(['Protected reference.', 'Table 3. Updated caption.']);
+  expect(applyTokenMapStrategy).toHaveBeenCalledTimes(1);
+});
+
+test('inline content-control paragraphs allow surrounding prose edits while block content controls stay read-only', async () => {
+  const source = ['DNA offers density1–8.', 'Table 3. Caption.'];
+  const document = nativeDocument(source);
+  const inlineControl = (value, prefix) => `<w:document xmlns:w="${W}"><w:body><w:p><w:r><w:t>${escaped(prefix)}</w:t></w:r>`
+    + `<w:sdt><w:sdtPr><w:placeholder><w:docPart w:val="${value}"/></w:placeholder></w:sdtPr>`
+    + '<w:sdtContent><w:r><w:t>1–8</w:t></w:r></w:sdtContent></w:sdt>'
+    + '<w:r><w:t>.</w:t></w:r></w:p></w:body></w:document>';
+  const { rangeStructureFingerprint } = require('../src/lib/ooxml-fingerprint.js');
+  const stagedFingerprints = [rangeStructureFingerprint(inlineControl('Placeholder-1', 'DNA offers density')),
+    rangeStructureFingerprint(paragraphXml(source[1]))];
+  let xmlVersion = 2;
+  const liveInlineXml = () => ({ value: inlineControl(`Placeholder-${xmlVersion++}`, document.states[0].text.replace(/1–8\.$/, '')) });
+  document.paragraphs[0].getOoxml.mockImplementation(liveInlineXml);
+  document.contentRanges[0].getOoxml.mockImplementation(liveInlineXml);
+
+  const result = await applyChunkResults(
+    [{ chunkId: 'section', status: 'fulfilled', amendment: 'DNA provides density1–8.\nTable 3. Updated caption.',
+      chunk: { id: 'section', paragraphs: source.map((text, index) => ({ text, revisionFingerprint: stagedFingerprints[index] })) } }],
+    new Map([['section', '_section']]),
+    { trackChangesEnabled: true, log: jest.fn(), chunkRevisionFingerprints: new Map([['section', stagedFingerprints]]) }
+  );
+
+  expect(result).toMatchObject({ amendmentsApplied: 1, failedChunkIds: [], errors: [] });
+  expect(document.states.map((state) => state.text)).toEqual(['DNA provides density1–8.', 'Table 3. Updated caption.']);
+  expect(applyTokenMapStrategy).toHaveBeenCalledTimes(2);
+
+  // A block-level SDT wrapping the whole paragraph must still block edits.
+  applyTokenMapStrategy.mockClear();
+  const blockDoc = nativeDocument(['Protected block.']);
+  const blockXml = `<w:document xmlns:w="${W}"><w:body><w:sdt><w:sdtPr><w:id w:val="1"/></w:sdtPr>`
+    + '<w:sdtContent><w:p><w:r><w:t>Protected block.</w:t></w:r></w:p></w:sdtContent></w:sdt></w:body></w:document>';
+  const blockFp = rangeStructureFingerprint(blockXml);
+  blockDoc.paragraphs[0].getOoxml.mockReturnValue({ value: blockXml });
+  blockDoc.contentRanges[0].getOoxml.mockReturnValue({ value: blockXml });
+  const blocked = await applyChunkResults(
+    [{ chunkId: 'block', status: 'fulfilled', amendment: 'Changed block.',
+      chunk: { id: 'block', paragraphs: [{ text: 'Protected block.', revisionFingerprint: blockFp }] } }],
+    new Map([['block', '_block']]),
+    { trackChangesEnabled: true, log: jest.fn(), chunkRevisionFingerprints: new Map([['block', [blockFp]]]) }
+  );
+  expect(blocked).toMatchObject({ amendmentsApplied: 0, failedChunkIds: ['block'] });
+  expect(blocked.errors[0]).toMatch(/protected objects cannot be safely edited/);
+  expect(applyTokenMapStrategy).not.toHaveBeenCalled();
+});
+
 test('re-anchoring skips a duplicate-text prefix whose fingerprint mismatches and anchors on the matching copy', async () => {
   const document = nativeDocument(['Repeated heading.', 'Repeated heading.']);
   // Make paragraph 0 bold while paragraph 1 keeps the plain staged fingerprint.

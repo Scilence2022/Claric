@@ -15,15 +15,16 @@ const escape = (text) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').r
  * deleted atoms and adjust live range boundaries, unlike flat string mocks. */
 function world(parts, { padding = false, nativeReviewed = false, nativeParagraphs = false,
     stickyContent = false, revisedPadding = false, nativeControls = false, rejectEmptyOoxml = false,
-    mathAbsorbsInsertBefore = false, mathAbsorbsInsertAfter = false,
+    mathAbsorbsInsertBefore = false, mathAbsorbsInsertAfter = false, linkSwitch = ' \\h\u0001',
     externalLinks = false, reviewedTransform = (text) => text, exportContiguousRevisions = false } = {}) {
     let sequence = 0;
-    // link: a Mac-style HYPERLINK field. Its reviewed text carries raw field
+    // link: a Mac/PC-style HYPERLINK field. Its reviewed text carries raw field
     // codes, a prefix ending inside its result exports the whole hyperlink,
     // and a range starting inside its result exports bare styled runs.
-    const atoms = parts.flatMap(({ text, type = 'plain', id = ++sequence, field = false, symbol = null, math = null, link = null }) =>
+    const atoms = parts.flatMap(({ text, type = 'plain', id = ++sequence, field = false, symbol = null, math = null, link = null, sdt = false }) =>
         Array.from(text).map((text, index, all) => ({ text, type, id, field, symbol, math, mathStart: index === 0,
-            link, linkStart: !!link && index === 0, linkEnd: !!link && index === all.length - 1 })));
+            link, linkStart: !!link && index === 0, linkEnd: !!link && index === all.length - 1,
+            sdt, sdtStart: !!sdt && index === 0, sdtEnd: !!sdt && index === all.length - 1 })));
     const ranges = [];
     const writes = [];
     const bookmarks = new Map();
@@ -49,7 +50,10 @@ function world(parts, { padding = false, nativeReviewed = false, nativeParagraph
             : `<w:hyperlink w:anchor="L${atom.id}">` : '') + visible
             + (atom.link && group.some((other, i) => i <= index && other.linkStart && other.id === atom.id)
                 && (atom.linkEnd || index === group.length - 1) ? '</w:hyperlink>' : '');
-        return atom.field ? `<w:fldSimple w:instr="HYPERLINK example">${visible}</w:fldSimple>` : linked;
+        const wrapped = atom.field ? `<w:fldSimple w:instr="HYPERLINK example">${visible}</w:fldSimple>` : linked;
+        if (!atom.sdt) return wrapped;
+        return (atom.sdtStart ? `<w:sdt><w:sdtPr><w:id w:val="${atom.id}"/><w:placeholder><w:docPart w:val="Placeholder-${xmlReads}"/></w:placeholder></w:sdtPr><w:sdtContent>` : '')
+            + wrapped + (atom.sdtEnd || index === group.length - 1 ? '</w:sdtContent></w:sdt>' : '');
         }).join('') + '</w:p>').join('');
         const end = revisedPadding && slice.some((atom) => atom.type !== 'plain')
             ? '<w:p><w:pPr><w:rPr><w:ins w:id="999"/></w:rPr></w:pPr></w:p>' : '<w:p/>';
@@ -86,7 +90,7 @@ function world(parts, { padding = false, nativeReviewed = false, nativeParagraph
             ...(nativeReviewed ? { getReviewedText: jest.fn(() => ({ value: reviewedTransform(
                 atoms.slice(span.start, span.end).filter((atom) => atom.type !== 'del').map((atom) => {
                     if (atom.math) return atom.mathStart ? atom.math.native : '';
-                    if (atom.link) return (atom.linkStart ? `\u0013HYPERLINK ${externalLinks ? `"${atom.link}"` : `\\l "L${atom.id}"`} \\h\u0001\u0014` : '')
+                    if (atom.link) return (atom.linkStart ? `\u0013HYPERLINK ${externalLinks ? `"${atom.link}"` : `\\l "L${atom.id}"`}${linkSwitch}\u0014` : '')
                         + atom.text + (atom.linkEnd ? '\u0015' : '');
                     const text = nativeControls && atom.symbol ? '(' : atom.text;
                     return nativeControls && atom.field ? '\u0013HYPERLINK example\u0014' + text + '\u0015' : text;
@@ -1220,4 +1224,62 @@ test('bookmark staging refreshes boundary fingerprints when Word alters boundary
     );
     expect(result).toMatchObject({ amendmentsApplied: 1, errors: [] });
     expect(w.state().text).toBe(after);
+});
+
+test('inline content-control citations allow surrounding prose polish across volatile placeholder updates and block edits inside the control', async () => {
+    const w = world([
+        { text: 'DNA has emerged as an attractive medium offering longevity' },
+        { text: '1–8', sdt: true },
+        { text: '. While synthesis remains costly, PCR enables replication.' },
+    ], { nativeReviewed: true, padding: true });
+    const parsed = await parseDocument();
+    expect(parsed.paragraphs[0].protectedSpans).toEqual([{ start: 58, end: 61 }]);
+    const chunk = { id: 'chunk-0', startIndex: 0, endIndex: 0, paragraphs: parsed.paragraphs };
+    w.bookmarks.set('chunk-0', w.scope);
+    const bookmarks = new Map([['chunk-0', 'chunk-0']]);
+
+    // Attempt to alter text inside the inline content control must fail closed with zero writes.
+    const unsafe = await applyChunkResults(
+        [{ chunkId: 'chunk-0', status: 'fulfilled',
+            amendment: 'DNA has emerged as an attractive medium offering longevity1–9. While synthesis remains costly, PCR enables replication.',
+            chunk }],
+        bookmarks,
+        { log: jest.fn(), chunkRevisionFingerprints: new Map([['chunk-0', chunk.paragraphs.map((p) => p.revisionFingerprint)]]) }
+    );
+    expect(unsafe.amendmentsApplied).toBe(0);
+    expect(unsafe.errors[0]).toMatch(/native field result or equation/);
+    expect(w.writes).toEqual([]);
+
+    // Editing surrounding prose succeeds even as Word rotates w:placeholder/w:docPart/@w:val on every read.
+    const polished = 'DNA has emerged as an attractive medium offering longevity1–8. Although synthesis remains costly, PCR enables replication.';
+    const applied = await applyChunkResults(
+        [{ chunkId: 'chunk-0', status: 'fulfilled', amendment: polished, chunk }],
+        bookmarks,
+        { trackChangesEnabled: true, log: jest.fn(), chunkRevisionFingerprints: new Map([['chunk-0', chunk.paragraphs.map((p) => p.revisionFingerprint)]]) }
+    );
+    expect(applied).toMatchObject({ amendmentsApplied: 1, errors: [] });
+    expect(w.state().text).toBe(polished);
+    expect(w.atoms.filter((atom) => atom.sdt).every((atom) => atom.type === 'plain')).toBe(true);
+    expect(w.writes.length).toBeGreaterThan(0);
+});
+
+test('whole-document polish verifies Windows external HYPERLINK fields with trailing U+0001 without OOXML fallback', async () => {
+    const url = 'http://43.196.74.134:81';
+    const w = world([
+        { text: 'A helper server was implemented and is accessible at ' },
+        { text: url, link: url },
+        { text: '.' },
+    ], { nativeReviewed: true, externalLinks: true, linkSwitch: '\u0001', padding: true });
+    const parsed = await parseDocument();
+    w.bookmarks.set('chunk', w.scope);
+    const log = jest.fn();
+    const amendment = `A helper server enabling practical execution was implemented and is accessible at ${url}.`;
+    const applied = await applyChunkResults(
+        [{ chunkId: 'chunk-3', status: 'fulfilled', amendment, chunk: { paragraphs: parsed.paragraphs, endIndex: 0 } }],
+        new Map([['chunk-3', 'chunk']]),
+        { trackChangesEnabled: true, log }
+    );
+    expect(applied).toMatchObject({ amendmentsApplied: 1, errors: [] });
+    expect(w.state().text).toBe(amendment);
+    expect(log).not.toHaveBeenCalledWith(expect.stringContaining('OOXML positions'), 'info');
 });
