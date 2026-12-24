@@ -24,8 +24,7 @@ import { createConversation } from './conversation.js';
 import { watchSelection, revealTextSnippet } from './word-actions.js';
 import { reapOrphanChunkBookmarks } from '../lib/reassembler.js';
 import * as chatView from './ui/chat-view.js';
-import { renderWelcomeChips, selectWelcomeSkills } from './ui/welcome.js';
-import { initInputBar } from './ui/input-bar.js';
+import { renderWelcomeExamples, WELCOME_EXAMPLES } from './ui/welcome.js';
 import { initContextCopy } from './ui/context-copy.js';
 import { initAboutView } from './ui/about-view.js';
 import { initScreenSharingView } from './ui/screen-sharing-view.js';
@@ -104,8 +103,12 @@ async function initialize() {
         }
     }
 
-    const { createDocumentWritingController, writingDetectionBackend, WRITING_DETECTION_TIMEOUT_MS } = await loadLazyModule('document-writing',
-        () => import(/* webpackChunkName: "document-writing" */ './document-writing-controller.js'));
+    // Load the composer alongside the pre-existing startup writing chunk.
+    // Keep the initial taskpane entrypoint within its production size budget.
+    const [{ createDocumentWritingController, writingDetectionBackend, WRITING_DETECTION_TIMEOUT_MS }, { initInputBar }] = await Promise.all([
+        loadLazyModule('document-writing', () => import(/* webpackChunkName: "document-writing" */ './document-writing-controller.js')),
+        loadLazyModule('composer', () => import(/* webpackChunkName: "composer" */ './ui/input-bar.js')),
+    ]);
     const documentWriting = createDocumentWritingController({
         identity: localIdentity,
         readText: () => extractDocumentStructured({ richness: 'plain' }),
@@ -248,13 +251,11 @@ async function initialize() {
     document.getElementById('logBtn').addEventListener('click', toggleLogDrawer);
     document.getElementById('newChatBtn').addEventListener('click', newChat);
 
-    // Welcome skill chips fill the input with the slash command. The
-    // built-ins only (hardcoded before) hid the reserved /mcp skill and
-    // imported SKILL.md packages — show the full "get started" set.
-    renderWelcomeChips(selectWelcomeSkills(listSkills(appState.promptManager)), (skill) => {
-        input.setValue(`${skill.slash} `);
-        input.focus();
-    });
+    // Examples are editable draft text, never automatically submitted. A
+    // restored or manually written draft is not discarded by a shortcut.
+    const examplePrompts = WELCOME_EXAMPLES.map((example) => example.prompt);
+    renderWelcomeExamples((prompt) => input.prefillExample(prompt, examplePrompts));
+    document.getElementById('welcomeConnectModel')?.addEventListener('click', () => settings.open('general'));
 
     updateComposerPills();
     const recent = listSessions();

@@ -131,6 +131,15 @@ and may incur a charge.
 
 ## First workflow
 
+The welcome page offers five editable example requests: **Polish writing**,
+**Proofread**, **Summarize**, **Translate**, and **Format document** (three-line
+tables and justified body paragraphs). Click an example, adjust the draft,
+then send it; clicking alone never runs a task. Select text for the
+selection-only examples. Use **Explore all commands**, the composer **+**
+button, or type `/` to find built-in, imported, and custom commands. Keep
+Auto-apply off when learning the editing workflow.
+
+
 1. **Start with a copy of a non-sensitive document.** Select one paragraph in
    Word, then ask: `Polish this paragraph for clarity without changing its meaning.`
    Chinese instructions work too, for example: `润色这段文字，保留原意。`

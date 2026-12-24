@@ -28,6 +28,20 @@ const ATTACHMENT_ICONS = Object.freeze({
     [ATTACHMENT_KIND.IMAGE]: '▦',
 });
 
+function filterSkills(skills, query) {
+    const term = query.trim().toLowerCase();
+    return skills.filter((skill) => [skill.slash, skill.name, skill.description, commandGroup(skill)]
+        .some((value) => String(value || '').toLowerCase().includes(term)));
+}
+
+function commandGroup(skill) {
+    if (skill.custom || skill.promptId || skill.imported) return 'Custom & imported';
+    return ({
+        amendment: 'Writing & editing', comment: 'Review & comments',
+        summary: 'Summaries', chat: 'Ask & analyze', context: 'Ask & analyze', tools: 'External tools',
+    })[skill.category] || 'Other commands';
+}
+
 /**
  * Initializes the input bar.
  *
@@ -67,6 +81,7 @@ export function initInputBar({ onSubmit, onCancel, getSkills, onOpenSettings, ge
     const thinkingMenu = document.getElementById('thinkingMenu');
     const addSkillBtn = document.getElementById('addSkillBtn');
     const skillsMenu = document.getElementById('skillsMenu');
+    const welcomeCommands = document.getElementById('welcomeCommands');
     const autoApplyToggle = document.getElementById('autoApplyToggle');
     const attachBtn = document.getElementById('attachBtn');
     const attachInput = document.getElementById('attachmentInput');
@@ -236,10 +251,7 @@ export function initInputBar({ onSubmit, onCancel, getSkills, onOpenSettings, ge
 
     /** Filters skills by the text after '/' and re-renders the picker. */
     function refreshPicker(filter) {
-        const skills = (getSkills() || []).filter((s) =>
-            s.slash.toLowerCase().includes(filter.toLowerCase()) ||
-            s.name.toLowerCase().includes(filter.toLowerCase())
-        );
+        const skills = filterSkills(getSkills() || [], filter);
         pickerItems = skills;
         pickerIndex = 0;
         picker.innerHTML = '';
@@ -277,6 +289,8 @@ export function initInputBar({ onSubmit, onCancel, getSkills, onOpenSettings, ge
         closePicker();
         textarea.focus();
         autosize();
+        historyIndex = null;
+        saveDraftNow();
     }
 
     function closePicker() {
@@ -587,6 +601,7 @@ export function initInputBar({ onSubmit, onCancel, getSkills, onOpenSettings, ge
     });
 
     textarea.addEventListener('input', () => {
+        if (errorEl?.textContent === 'Your draft is still here. Clear it first to try an example.') clearError();
         autosize();
         scheduleDraftSave();
         historyIndex = null; // manual edit — ↑ restarts from the newest entry
@@ -681,65 +696,100 @@ export function initInputBar({ onSubmit, onCancel, getSkills, onOpenSettings, ge
         }
     });
 
-    // "+" opens a menu of all skills (the "/" picker's click-first twin).
-    // Picking one inserts its slash command so the user can add arguments.
-    function openSkillsMenu() {
-        const skills = getSkills() || [];
-        skillsMenu.innerHTML = '';
-        if (skills.length === 0) {
-            const empty = document.createElement('div');
-            empty.className = 'skill-picker-desc';
-            empty.textContent = 'No slash commands available.';
-            skillsMenu.appendChild(empty);
-        }
-        for (const skill of skills) {
-            const item = document.createElement('button');
-            item.type = 'button';
-            item.className = 'skill-picker-item';
-            item.setAttribute('role', 'menuitem');
+    // Both the compact welcome page and the composer "+" open the same
+    // searchable command browser. It reads the live registry on each open.
+    let skillsMenuTrigger = null;
+    function openSkillsMenu(trigger) {
+        skillsMenuTrigger = trigger;
+        skillsMenu.replaceChildren();
+        const search = document.createElement('input');
+        search.type = 'search';
+        search.className = 'skill-search';
+        search.placeholder = 'Search commands…';
+        search.setAttribute('aria-label', 'Search commands');
+        const results = document.createElement('div');
+        skillsMenu.append(search, results);
 
-            const name = document.createElement('span');
-            name.className = 'skill-picker-name';
-            name.textContent = skill.slash;
-            const desc = document.createElement('span');
-            desc.className = 'skill-picker-desc';
-            desc.textContent = skill.description;
-
-            item.appendChild(name);
-            item.appendChild(desc);
-            item.addEventListener('click', () => {
-                closeSkillsMenu();
-                pickSkill(skill);
-            });
-            skillsMenu.appendChild(item);
+        function renderResults() {
+            results.replaceChildren();
+            const groups = new Map();
+            for (const skill of filterSkills(getSkills() || [], search.value)) {
+                const label = commandGroup(skill);
+                if (!groups.has(label)) groups.set(label, []);
+                groups.get(label).push(skill);
+            }
+            if (!groups.size) {
+                const empty = document.createElement('div');
+                empty.className = 'skill-picker-desc';
+                empty.setAttribute('role', 'status');
+                empty.textContent = 'No matching slash commands.';
+                results.appendChild(empty);
+            }
+            for (const [label, skills] of groups) {
+                const heading = document.createElement('div');
+                heading.className = 'skill-group-title';
+                heading.textContent = label;
+                results.appendChild(heading);
+                for (const skill of skills) {
+                    const item = document.createElement('button');
+                    item.type = 'button';
+                    item.className = 'skill-picker-item';
+                    const name = document.createElement('span');
+                    name.className = 'skill-picker-name';
+                    name.textContent = skill.slash;
+                    const desc = document.createElement('span');
+                    desc.className = 'skill-picker-desc';
+                    desc.textContent = skill.description;
+                    item.append(name, desc);
+                    item.addEventListener('click', () => {
+                        closeSkillsMenu();
+                        pickSkill(skill);
+                    });
+                    results.appendChild(item);
+                }
+            }
         }
+        search.addEventListener('input', renderResults);
+        search.addEventListener('keydown', (event) => {
+            if (event.key === 'ArrowDown') {
+                event.preventDefault();
+                results.querySelector('button')?.focus();
+            }
+        });
+        renderResults();
         skillsMenu.removeAttribute('hidden');
-        addSkillBtn.setAttribute('aria-expanded', 'true');
+        for (const button of [addSkillBtn, welcomeCommands]) button?.setAttribute('aria-expanded', 'true');
+        search.focus();
     }
 
-    function closeSkillsMenu() {
-        skillsMenu.setAttribute('hidden', '');
-        addSkillBtn.setAttribute('aria-expanded', 'false');
+    function closeSkillsMenu(restoreFocus = false) {
+        skillsMenu?.setAttribute('hidden', '');
+        for (const button of [addSkillBtn, welcomeCommands]) button?.setAttribute('aria-expanded', 'false');
+        if (restoreFocus) skillsMenuTrigger?.focus();
+        skillsMenuTrigger = null;
     }
 
-    if (addSkillBtn && skillsMenu) {
-        addSkillBtn.addEventListener('click', () => {
-            if (skillsMenu.hasAttribute('hidden')) {
-                closePicker();
-                openSkillsMenu();
-            } else {
+    if (skillsMenu) {
+        for (const trigger of [addSkillBtn, welcomeCommands].filter(Boolean)) {
+            trigger.addEventListener('click', () => {
+                if (skillsMenu.hasAttribute('hidden')) {
+                    closePicker();
+                    openSkillsMenu(trigger);
+                } else {
+                    closeSkillsMenu();
+                }
+            });
+        }
+        document.addEventListener('click', (event) => {
+            if (!skillsMenu.hasAttribute('hidden') && !skillsMenu.contains(event.target)
+                && ![addSkillBtn, welcomeCommands].some((button) => button?.contains(event.target))) {
                 closeSkillsMenu();
             }
         });
-        document.addEventListener('click', (e) => {
-            if (!skillsMenu.hasAttribute('hidden') &&
-                !skillsMenu.contains(e.target) && e.target !== addSkillBtn) {
-                closeSkillsMenu();
-            }
-        });
-        document.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape' && !skillsMenu.hasAttribute('hidden')) {
-                closeSkillsMenu();
+        document.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape' && !skillsMenu.hasAttribute('hidden')) {
+                event.preventDefault();
+                closeSkillsMenu(true);
             }
         });
     }
@@ -1000,7 +1050,26 @@ export function initInputBar({ onSubmit, onCancel, getSkills, onOpenSettings, ge
             if (attachBtn) attachBtn.disabled = isProcessing || parsing;
             renderChips();
         },
-        /** Sets the textarea content (skill chips, Edit, post-submit clear). */
+        /** Fill a starter request without destroying an existing user draft. */
+        prefillExample(prompt, examples = []) {
+            if (processing || composing) return false;
+            if (textarea.value.trim() && !examples.includes(textarea.value)) {
+                showError('Your draft is still here. Clear it first to try an example.');
+                textarea.focus();
+                return false;
+            }
+            if (errorEl?.textContent === 'Your draft is still here. Clear it first to try an example.') clearError();
+            textarea.value = prompt;
+            autosize();
+            closePicker();
+            closeSkillsMenu();
+            historyIndex = null;
+            saveDraftNow();
+            textarea.focus();
+            textarea.setSelectionRange(prompt.length, prompt.length);
+            return true;
+        },
+        /** Sets the textarea content (Edit, post-submit clear). */
         setValue(text) {
             textarea.value = text;
             autosize();
@@ -1051,6 +1120,8 @@ export function initInputBar({ onSubmit, onCancel, getSkills, onOpenSettings, ge
             const tableRegion = (content && typeof content.tableRegion === 'object') ? content.tableRegion : null;
             const hasTable = !!(content && content.hasMultiCellTableRegion);
             const trimmed = text.trim();
+            const scope = document.getElementById('welcomeScope');
+            if (scope) scope.textContent = trimmed || images.length || hasTable ? 'Selection available' : 'Current document';
             if (!trimmed && images.length === 0 && !hasTable) {
                 preview.setAttribute('hidden', '');
                 return;

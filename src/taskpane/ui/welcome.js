@@ -1,52 +1,46 @@
 /**
- * Welcome Module
- *
- * Renders the empty-state welcome block with skill chip buttons. Clicking a
- * chip hands the skill's slash command to the input bar.
- *
- * @module ui/welcome
+ * Compact, chat-first welcome state. Examples only fill the composer; users
+ * can edit the text and explicitly send it through the normal turn pipeline.
+ * The full, live command registry belongs in the composer command browser.
  */
+export const WELCOME_EXAMPLES = Object.freeze([
+    { id: 'polish', label: 'Polish writing', detail: 'Improve clarity and flow', icon: '✎',
+        prompt: 'Polish the selected text for clarity and flow without changing its meaning.' },
+    { id: 'proofread', label: 'Proofread', detail: 'Fix grammar and spelling', icon: '✓',
+        prompt: 'Copy-edit the selected text to fix spelling, grammar and punctuation.' },
+    { id: 'summarize', label: 'Summarize', detail: 'Get the key points', icon: '≡',
+        prompt: 'What are the key points of the entire document? Summarize them in chat.' },
+    { id: 'translate', label: 'Translate', detail: 'Choose a target language', icon: '文',
+        prompt: 'Translate the selected text into English, preserving its meaning and terminology.' },
+    { id: 'format', label: 'Format document', detail: 'Three-line tables and justified paragraphs', icon: '▤',
+        prompt: 'Convert all tables in the entire document to three-line tables and set the alignment of all body paragraphs to justified. Preserve the wording and data.' },
+].map(Object.freeze));
 
-/**
- * Renders skill chips into the welcome container.
- *
- * @param {Array<object>} skills - Skills to show (built-ins)
- * @param {function(object)} onPick - Called with the chosen skill
- */
-export function renderWelcomeChips(skills, onPick) {
-    const container = document.getElementById('skillChips');
+export function renderWelcomeExamples(onPick) {
+    const container = document.getElementById('welcomeExamples');
     if (!container) return;
-
-    container.innerHTML = '';
-    for (const skill of skills) {
-        const chip = document.createElement('button');
-        chip.type = 'button';
-        chip.className = 'skill-chip';
-
+    container.replaceChildren();
+    for (const example of WELCOME_EXAMPLES) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'welcome-example';
+        button.dataset.example = example.id;
+        button.title = example.detail;
+        const icon = document.createElement('span');
+        icon.className = 'welcome-example-icon';
+        icon.setAttribute('aria-hidden', 'true');
+        icon.textContent = example.icon;
+        const copy = document.createElement('span');
+        copy.className = 'welcome-example-copy';
         const name = document.createElement('span');
-        name.className = 'skill-chip-name';
-        name.textContent = skill.slash;
-        const desc = document.createElement('span');
-        desc.className = 'skill-chip-desc';
-        desc.textContent = skill.description;
-
-        chip.appendChild(name);
-        chip.appendChild(desc);
-        chip.addEventListener('click', () => onPick(skill));
-        container.appendChild(chip);
+        name.className = 'welcome-example-name';
+        name.textContent = example.label;
+        const detail = document.createElement('span');
+        detail.className = 'welcome-example-detail';
+        detail.textContent = example.detail;
+        copy.append(name, detail);
+        button.append(icon, copy);
+        button.addEventListener('click', () => onPick(example.prompt));
+        container.append(button);
     }
-}
-
-
-/**
- * Selects which skills earn a welcome-screen chip: the built-ins, the
- * reserved /mcp skill, and imported SKILL.md packages. Prompt-derived
- * customs are excluded — the user authored those and already knows them;
- * the welcome list stays a "get started" set.
- *
- * @param {Array<object>} skills - Full skill list (from listSkills)
- * @returns {Array<object>}
- */
-export function selectWelcomeSkills(skills) {
-    return (skills || []).filter((s) => s && !s.custom && !s.promptId);
 }

@@ -697,7 +697,7 @@ export function routeTurn(text, {
         const actionText = editHint.intentText;
         const families = countIntentFamilies(actionText);
         const docCompound = !imageSelected && looksLikeDocumentImageIntent(actionText) ? 1 : 0;
-        const tableDocCompound = !hasMultiCellTableRegion && looksLikeDocumentTableIntent(actionText) ? 1 : 0;
+        const tableDocCompound = (!hasMultiCellTableRegion || explicitScope === 'document') && looksLikeDocumentTableIntent(actionText) ? 1 : 0;
         const proseAndFormat = editHint.needsDocumentEdit && looksLikeFormatIntent(actionText);
         const actionCount = (actionText.match(/插入|添加|增加|创建|生成|修改|调整|润色|删除|加粗|设置|补充|整合|统一|压缩|精简|缩短|扩写|续写|\b(?:insert|add|create|edit|format|remove|delete|bold|revise|rewrite|polish|shorten|summarize|expand)\b/gi) || []).length;
         const crossActionSequence = !looksLikeQuestion(trimmed) && !imageSelected && !hasMultiCellTableRegion
@@ -781,11 +781,12 @@ export function routeTurn(text, {
     if (looksLikeCleanupIntent(trimmed)) {
         return scopedCleanupTurn(trimmed, selectionPresent && textSelected && !hasMultiCellTableRegion);
     }
-    // An explicitly selected date edit needs a text target even if the
-    // selection was cleared before submission. The amendment reader will
-    // report the missing selection without expanding the edit to the body.
-    if (requestScope === 'selection' && !textSelected && !hasMultiCellTableRegion
-        && requestsDateTextEdit(intentText(trimmed)) && !looksLikeQuestion(trimmed)) {
+    // Explicit selected-text edits (including beginner examples) must not
+    // expand to the full document if the live selection disappears.
+    if (requestScope === 'selection' && !textSelected && !hasMultiCellTableRegion && !looksLikeQuestion(trimmed)
+        && (requestsDateTextEdit(intentText(trimmed))
+            || (explicitScope === 'selection' && (!selectionPresent || /\bselected\s+(?:text|paragraphs?|passage|content)\b/i.test(trimmed))
+                && (looksLikeEditIntent(trimmed) || SELECTION_REWRITE_RE.test(intentText(trimmed)))))) {
         return { type: TURN_TYPE.SELECTION_EDIT, instruction: trimmed };
     }
     if (selectionPresent) {
@@ -2938,6 +2939,11 @@ export function createConversation(deps) {
         turnDeps.selectionParagraphContext = selectionParagraphContext;
 
         try {
+            if (turn.type === TURN_TYPE.SELECTION_EDIT && !hasTextSelection
+                && !hasMultiCellTableRegion) {
+                msg.markError('Select the target text in Word and resubmit your request.');
+                return;
+            }
             const usesWritingSettings = WRITING_TURNS.has(turn.type)
                 || (turn.type === TURN_TYPE.SKILL && turn.skill.category !== 'tools');
             if (documentWriting && usesWritingSettings) {

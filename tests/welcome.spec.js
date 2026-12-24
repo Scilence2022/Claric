@@ -1,48 +1,97 @@
 /** @jest-environment jsdom */
+const { renderWelcomeExamples, WELCOME_EXAMPLES } = require('../src/taskpane/ui/welcome.js');
+const { initInputBar } = require('../src/taskpane/ui/input-bar.js');
+const { setConnectionStatus } = require('../src/taskpane/ui/status-bar.js');
+const { routeTurn, TURN_TYPE } = require('../src/taskpane/conversation.js');
+const fs = require('fs');
+const path = require('path');
 
-/**
- * Welcome screen tests: chip rendering and the get-started skill selector
- * (built-ins + reserved /mcp + imported packages; prompt customs excluded).
- */
-
-const { renderWelcomeChips, selectWelcomeSkills } = require('../src/taskpane/ui/welcome.js');
-
-function setupDom() {
-    document.body.innerHTML = '<div id="skillChips"></div>';
+function setup() {
+    const html = fs.readFileSync(path.join(__dirname, '../src/taskpane/taskpane.html'), 'utf8');
+    document.body.innerHTML = html.slice(html.indexOf('<body>') + 6, html.indexOf('</body>'));
+    const onSubmit = jest.fn();
+    const bar = initInputBar({ onSubmit, onCancel: jest.fn(), getSkills: () => [
+        { name: 'polish', slash: '/polish', category: 'amendment', description: 'Improve prose' },
+        { name: 'contract', slash: '/contract', category: 'summary', description: 'Key commercial terms' },
+        { name: 'custom', slash: '/custom', custom: true, description: 'Custom instruction' },
+        { name: 'imported', slash: '/imported', imported: true, description: 'Imported package' },
+    ] });
+    renderWelcomeExamples((prompt) => bar.prefillExample(prompt, WELCOME_EXAMPLES.map((e) => e.prompt)));
+    return { onSubmit, bar, textarea: document.getElementById('chatInput') };
 }
 
-describe('selectWelcomeSkills', () => {
-    test('keeps builtins, the reserved /mcp skill, and imported packages; drops prompt customs', () => {
-        const skills = [
-            { name: 'check-doc', slash: '/check-doc' },
-            { name: 'mcp', slash: '/mcp', reserved: true, category: 'tools' },
-            { name: 'imported-skill', slash: '/imported-skill', imported: true },
-            { name: 'my-prompt', slash: '/my-prompt', custom: true, promptId: 'my-prompt' },
-        ];
-        expect(selectWelcomeSkills(skills).map((s) => s.name)).toEqual([
-            'check-doc', 'mcp', 'imported-skill',
-        ]);
-    });
-
-    test('tolerates a missing list', () => {
-        expect(selectWelcomeSkills(null)).toEqual([]);
-    });
+test('five compact examples prefill only, format prompt is explicit, and existing draft survives', () => {
+    const { onSubmit, textarea } = setup();
+    const buttons = document.querySelectorAll('#welcomeExamples button');
+    expect(buttons).toHaveLength(5);
+    expect(buttons[0].textContent).toContain('Polish writing');
+    buttons[0].click();
+    expect(textarea.value).toContain('selected text');
+    buttons[4].click();
+    expect(textarea.value).toMatch(/all tables in the entire document.*three-line tables.*alignment of all body paragraphs to justified/);
+    expect(onSubmit).not.toHaveBeenCalled();
+    textarea.value = 'My unfinished manuscript request';
+    buttons[1].click();
+    expect(textarea.value).toBe('My unfinished manuscript request');
+    expect(document.getElementById('inputError').hidden).toBe(false);
+    textarea.value = '';
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    buttons[4].click();
+    document.getElementById('sendBtn').click();
+    expect(onSubmit).toHaveBeenCalledWith(WELCOME_EXAMPLES[4].prompt, []);
 });
 
-describe('renderWelcomeChips', () => {
-    beforeEach(setupDom);
+test('full live command browser is searchable by description, categories and custom/imported names', () => {
+    const { onSubmit, textarea } = setup();
+    textarea.value = 'Unsent draft';
+    const browse = document.getElementById('welcomeCommands');
+    browse.click();
+    const menu = document.getElementById('skillsMenu');
+    expect(menu.hidden).toBe(false);
+    expect(textarea.value).toBe('Unsent draft');
+    expect(menu.querySelectorAll('.skill-picker-item')).toHaveLength(4);
+    expect(menu.textContent).toContain('Custom & imported');
+    const search = menu.querySelector('input');
+    expect(document.activeElement).toBe(search);
+    search.value = 'commercial';
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(menu.querySelectorAll('.skill-picker-item')).toHaveLength(1);
+    search.value = 'no matching results';
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(menu.textContent).toContain('No matching');
+    search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(menu.hidden).toBe(true);
+    expect(document.activeElement).toBe(browse);
+    document.getElementById('addSkillBtn').click();
+    menu.querySelector('.skill-picker-item').click();
+    expect(textarea.value).toBe('/polish ');
+    expect(onSubmit).not.toHaveBeenCalled();
+});
 
-    test('renders one chip per skill and fills the input on click', () => {
-        const picked = [];
-        renderWelcomeChips([
-            { slash: '/mcp', description: 'Run with MCP tools' },
-            { slash: '/copy-edit', description: 'Fix errors' },
-        ], (skill) => picked.push(skill.slash));
+test('connection and live scope hints are independent from editing preferences', () => {
+    const { bar } = setup();
+    setConnectionStatus('error', 'Disconnected');
+    expect(document.getElementById('welcomeConnectModel').hidden).toBe(false);
+    setConnectionStatus('connected', 'Connected');
+    expect(document.getElementById('welcomeConnectModel').hidden).toBe(true);
+    bar.setSelectionPreview({ text: 'A paragraph' });
+    expect(document.getElementById('welcomeScope').textContent).toBe('Selection available');
+    bar.setSelectionPreview('');
+    expect(document.getElementById('welcomeScope').textContent).toBe('Current document');
+});
 
-        const chips = document.querySelectorAll('.skill-chip');
-        expect(chips).toHaveLength(2);
-        expect(chips[0].textContent).toContain('/mcp');
-        chips[0].click();
-        expect(picked).toEqual(['/mcp']);
-    });
+test.each(WELCOME_EXAMPLES.filter((example) => ['polish', 'proofread', 'translate'].includes(example.id)))(
+    '$label remains a selection edit even when selection is lost',
+    ({ prompt }) => {
+        for (const ctx of [{ hasSelection: true }, { hasSelection: false }, { hasSelection: true, hasImageSelection: true, hasTextSelection: false }]) {
+            expect(routeTurn(prompt, ctx).type).toBe(TURN_TYPE.SELECTION_EDIT);
+        }
+    },
+);
+
+test('summarize is chat-only and formatting requests a compound workflow even with incidental selection', () => {
+    expect(routeTurn(WELCOME_EXAMPLES[2].prompt, { hasSelection: true }).type).toBe(TURN_TYPE.DOC_QA);
+    for (const ctx of [{ hasSelection: true }, { hasSelection: false }, { hasSelection: true, hasMultiCellTableRegion: true }]) {
+        expect(routeTurn(WELCOME_EXAMPLES[4].prompt, ctx).type).toBe(TURN_TYPE.COMPOUND);
+    }
 });
