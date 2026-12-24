@@ -890,6 +890,26 @@ describe('createConversation.submit', () => {
   });
 
 
+  test.each([
+    'Polish the selected text for clarity and flow without changing its meaning.',
+    'Copy-edit the selected text to fix spelling, grammar and punctuation.',
+    'Translate the selected text into English, preserving its meaning and terminology.',
+  ])('selection-only example cannot expand to the document when selection disappears: %s', async (prompt) => {
+    const actions = makeActions();
+    const view = makeView();
+    const documentWriting = { detect: jest.fn(), settings: {} };
+    const conv = createConversation({
+      appState: makeAppState(), view, input: makeInput(), log: jest.fn(), actions,
+      documentWriting, getSelectionText: async () => '',
+    });
+    await conv.submit(prompt);
+    expect(view._msg.markError).toHaveBeenCalledWith(expect.stringContaining('Select the target text'));
+    expect(documentWriting.detect).not.toHaveBeenCalled();
+    expect(actions.runDocumentSkill).not.toHaveBeenCalled();
+    expect(actions.prepareSelectionAmendment).not.toHaveBeenCalled();
+    expect(view._msg.attachProposal).not.toHaveBeenCalled();
+  });
+
   test('free text + selection runs the selection-edit pipeline (proposal card, no direct apply)', async () => {
     const appState = makeAppState();
     const view = makeView();

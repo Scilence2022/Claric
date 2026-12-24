@@ -98,8 +98,9 @@ describe('settings tabs markup contract', () => {
     });
 
     test('user-facing copy says slash commands, not skills, for the command list', () => {
-        expect(html).toContain('Get started with these slash commands:');
-        expect(html).toContain('Ask for help, or / for commands');
+        expect(html).toContain('Explore all commands');
+        expect(html).not.toContain('Get started with these slash commands:');
+        expect(html).toContain('Ask Claric anything, or / for commands');
         expect(html).toContain('aria-label="Slash commands"');
         expect(html).not.toContain('Get started with these skills:');
         expect(html).not.toContain('/ for skills');

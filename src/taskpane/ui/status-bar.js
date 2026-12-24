@@ -182,6 +182,8 @@ export function setConnectionStatus(state, text) {
         container.title = text;
         container.setAttribute('aria-label', text);
     }
+    const connectModel = document.getElementById('welcomeConnectModel');
+    if (connectModel) connectModel.hidden = state !== 'error';
     for (const id of ['connectionError', 'settingsConnectionStatus']) {
         const feedback = document.getElementById(id);
         if (feedback) {
