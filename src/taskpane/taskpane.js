@@ -25,7 +25,6 @@ import { watchSelection, revealTextSnippet } from './word-actions.js';
 import { reapOrphanChunkBookmarks } from '../lib/reassembler.js';
 import * as chatView from './ui/chat-view.js';
 import { renderWelcomeExamples, WELCOME_EXAMPLES } from './ui/welcome.js';
-import { initInputBar } from './ui/input-bar.js';
 import { initContextCopy } from './ui/context-copy.js';
 import { initAboutView } from './ui/about-view.js';
 import { initScreenSharingView } from './ui/screen-sharing-view.js';
@@ -104,8 +103,12 @@ async function initialize() {
         }
     }
 
-    const { createDocumentWritingController, writingDetectionBackend, WRITING_DETECTION_TIMEOUT_MS } = await loadLazyModule('document-writing',
-        () => import(/* webpackChunkName: "document-writing" */ './document-writing-controller.js'));
+    // Load the composer alongside the pre-existing startup writing chunk.
+    // Keep the initial taskpane entrypoint within its production size budget.
+    const [{ createDocumentWritingController, writingDetectionBackend, WRITING_DETECTION_TIMEOUT_MS }, { initInputBar }] = await Promise.all([
+        loadLazyModule('document-writing', () => import(/* webpackChunkName: "document-writing" */ './document-writing-controller.js')),
+        loadLazyModule('composer', () => import(/* webpackChunkName: "composer" */ './ui/input-bar.js')),
+    ]);
     const documentWriting = createDocumentWritingController({
         identity: localIdentity,
         readText: () => extractDocumentStructured({ richness: 'plain' }),
