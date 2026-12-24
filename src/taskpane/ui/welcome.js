@@ -25,6 +25,7 @@ export function renderWelcomeExamples(onPick) {
         button.type = 'button';
         button.className = 'welcome-example';
         button.dataset.example = example.id;
+        button.title = example.detail;
         const icon = document.createElement('span');
         icon.className = 'welcome-example-icon';
         icon.setAttribute('aria-hidden', 'true');

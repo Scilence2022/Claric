@@ -936,6 +936,19 @@ body {
 
 .welcome-connect { border: 1px solid var(--accent-soft-border); border-radius: var(--border-radius-sm); margin: 0 0 var(--spacing-md); }
 .welcome-commands:hover, .welcome-connect:hover { text-decoration: underline; }
+/* Word's usual narrow taskpane: retain concise labels and the formatting
+   example, with the other descriptions available as tooltips. */
+@media (max-width: 480px) {
+    .welcome { padding: 12px 8px; }
+    .welcome-brand { margin-bottom: var(--spacing-sm); }
+    .welcome-brand-icon { width: 32px; height: 32px; }
+    .welcome-intro, .welcome-hint { line-height: 1.35; }
+    .welcome-scope { margin-bottom: var(--spacing-sm); }
+    .welcome-connect { margin-bottom: var(--spacing-sm); padding: 6px 8px; }
+    .welcome-example { padding: 8px; align-items: center; }
+    .welcome-example:not([data-example="format"]) .welcome-example-detail { display: none; }
+    .welcome-commands { margin-top: var(--spacing-xs); padding: 5px; }
+}
 @media (max-width: 280px) {
     .welcome-examples { grid-template-columns: minmax(0, 1fr); }
 }
