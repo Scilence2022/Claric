@@ -894,7 +894,7 @@ describe('createConversation.submit', () => {
     'Polish the selected text for clarity and flow without changing its meaning.',
     'Copy-edit the selected text to fix spelling, grammar and punctuation.',
     'Translate the selected text into English, preserving its meaning and terminology.',
-  ])('selection-only example cannot expand to the document when selection disappears: %s', async (prompt) => {
+  ])('explicit selected-text request cannot expand to the document when selection disappears: %s', async (prompt) => {
     const actions = makeActions();
     const view = makeView();
     const documentWriting = { detect: jest.fn(), settings: {} };
