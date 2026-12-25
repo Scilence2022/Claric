@@ -1219,4 +1219,34 @@ describe('document-order editing across parallel chunks', () => {
     expect(result.amendment).toBe(repeated);
     expect(send).toHaveBeenCalledTimes(1);
   });
+
+  test('instructs the model to keep uneditable paragraphs verbatim and restores them if altered', async () => {
+    const mixed = {
+      id: 'chunk-ro',
+      startIndex: 0,
+      endIndex: 1,
+      tokenCount: 40,
+      sectionTitle: '',
+      overlapBefore: '',
+      paragraphs: [
+        { index: 0, text: 'Editable sentence.', protectedSpans: [] },
+        { index: 1, text: 'Protected paragraph.', protectedSpans: [], uneditable: true, protectionReasons: ['pPrChange'] },
+      ],
+    };
+    const send = jest.fn(async (_config, messages) => {
+      const prompt = messages.at(-1).content;
+      expect(prompt).toContain('Read-only paragraph(s) 2');
+      return '⟦CLARIC_PARAGRAPH_1⟧Polished sentence.⟦/CLARIC_PARAGRAPH_1⟧\n'
+        + '⟦CLARIC_PARAGRAPH_2⟧Altered protected paragraph.⟦/CLARIC_PARAGRAPH_2⟧';
+    });
+    const logger = jest.fn();
+    const [result] = await processChunksParallel([mixed], {
+      documentContext: mockDocumentContext(), config: {}, sendMessagesFn: send,
+      promptManager: mockPromptManager('amendment'), log: logger,
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe('fulfilled');
+    expect(result.amendment).toBe('Polished sentence.\nProtected paragraph.');
+    expect(logger).toHaveBeenCalledWith(expect.stringContaining('Preserved 1 read-only protected paragraph(s) verbatim: Paragraph 2 (pPrChange)'), 'info');
+  });
 });

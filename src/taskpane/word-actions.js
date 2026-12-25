@@ -3408,6 +3408,7 @@ export async function runDocumentSkill(deps, { category, promptTemplate, comment
         }
 
         const applicationFailures = applicationResult.failedChunkIds?.length || 0;
+        const skippedProtectedParagraphs = applicationResult.skippedParagraphs?.length || 0;
         const incompleteWrites = (applicationResult.partialChunkIds?.length || 0)
             + (applicationResult.uncertainChunkIds?.length || 0);
         log(
@@ -3416,9 +3417,10 @@ export async function runDocumentSkill(deps, { category, promptTemplate, comment
             `${applicationResult.commentsInserted} comments inserted` +
             (failed > 0 ? `, ${failed} chunks failed` : '') +
             (applicationFailures > 0 ? `, ${applicationFailures} section(s) failed during application` : '') +
+            (skippedProtectedParagraphs > 0 ? `, ${skippedProtectedParagraphs} protected paragraph(s) left untouched` : '') +
             (incompleteWrites > 0 ? '; some edits already reached Word; inspect the document and draft fresh edits' : '') +
             (cancelled > 0 ? `, ${cancelled} chunks cancelled` : ''),
-            failed > 0 || applicationResult.errors?.length ? 'warning' : 'success'
+            failed > 0 || applicationResult.errors?.length || skippedProtectedParagraphs > 0 ? 'warning' : 'success'
         );
 
         if (failed > 0 && logWithRetry) {

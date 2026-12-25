@@ -15,7 +15,7 @@ const escape = (text) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').r
  * deleted atoms and adjust live range boundaries, unlike flat string mocks. */
 function world(parts, { padding = false, nativeReviewed = false, nativeParagraphs = false,
     stickyContent = false, revisedPadding = false, nativeControls = false, rejectEmptyOoxml = false,
-    mathAbsorbsInsertBefore = false, mathAbsorbsInsertAfter = false, linkSwitch = ' \\h\u0001',
+    mathAbsorbsInsertBefore = false, mathAbsorbsInsertAfter = false, linkSwitch = ' \\h\u0001', sdtDelimiters = false,
     externalLinks = false, reviewedTransform = (text) => text, exportContiguousRevisions = false } = {}) {
     let sequence = 0;
     // link: a Mac/PC-style HYPERLINK field. Its reviewed text carries raw field
@@ -93,7 +93,11 @@ function world(parts, { padding = false, nativeReviewed = false, nativeParagraph
                     if (atom.link) return (atom.linkStart ? `\u0013HYPERLINK ${externalLinks ? `"${atom.link}"` : `\\l "L${atom.id}"`}${linkSwitch}\u0014` : '')
                         + atom.text + (atom.linkEnd ? '\u0015' : '');
                     const text = nativeControls && atom.symbol ? '(' : atom.text;
-                    return nativeControls && atom.field ? '\u0013HYPERLINK example\u0014' + text + '\u0015' : text;
+                    const body = nativeControls && atom.field ? '\u0013HYPERLINK example\u0014' + text + '\u0015' : text;
+                    if (sdtDelimiters && atom.sdt) {
+                        return (atom.sdtStart ? '<' : '') + body + (atom.sdtEnd ? '>' : '');
+                    }
+                    return body;
                 }).join('').replace(/\n/g, '\r').replace(/‑/g, nativeControls ? '\u001E' : '‑'),
                 { wholeParagraph: span.start === 0 && span.end === atoms.length, atoms: atoms.slice(span.start, span.end) }) })) } : {}),
             getRange: (location) => location === 'Start' ? makeRange(span.start, span.start)
@@ -1277,6 +1281,26 @@ test('whole-document polish verifies Windows external HYPERLINK fields with trai
     const applied = await applyChunkResults(
         [{ chunkId: 'chunk-3', status: 'fulfilled', amendment, chunk: { paragraphs: parsed.paragraphs, endIndex: 0 } }],
         new Map([['chunk-3', 'chunk']]),
+        { trackChangesEnabled: true, log }
+    );
+    expect(applied).toMatchObject({ amendmentsApplied: 1, errors: [] });
+    expect(w.state().text).toBe(amendment);
+    expect(log).not.toHaveBeenCalledWith(expect.stringContaining('OOXML positions'), 'info');
+});
+
+test('whole-document polish verifies Windows Citavi inline SDT angle-bracket delimiters without OOXML fallback', async () => {
+    const w = world([
+        { text: 'Beyond DNA storage, tokens link digital assets' },
+        { text: '57', sdt: true, field: true },
+        { text: '. These systems resist purely digital attacks.' },
+    ], { nativeReviewed: true, sdtDelimiters: true, padding: true });
+    const parsed = await parseDocument();
+    w.bookmarks.set('chunk', w.scope);
+    const log = jest.fn();
+    const amendment = 'Beyond DNA storage, physical tokens link digital assets57. These systems resist purely digital attacks.';
+    const applied = await applyChunkResults(
+        [{ chunkId: 'chunk-1', status: 'fulfilled', amendment, chunk: { paragraphs: parsed.paragraphs, endIndex: 0 } }],
+        new Map([['chunk-1', 'chunk']]),
         { trackChangesEnabled: true, log }
     );
     expect(applied).toMatchObject({ amendmentsApplied: 1, errors: [] });

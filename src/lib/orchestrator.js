@@ -166,6 +166,12 @@ function _composeChunkMessages(chunk, documentContext, promptManager, mode, comm
       .map(({ start, end }) => ({ paragraph: index + 1, text: paragraph.text.slice(start, end) })));
     if (fields.length) userContent += '\n- The following native field results and equations are read-only document data. Preserve their exact text in their original paragraphs; only edit surrounding prose:\n'
       + JSON.stringify(fields.map((field) => ({ ...field, text: defangProtocolMarkers(field.text) })));
+    const readOnly = chunk.paragraphs
+      .map((paragraph, index) => (paragraph.uneditable ? index + 1 : null))
+      .filter((index) => index !== null);
+    if (readOnly.length) {
+      userContent += `\n- Paragraph(s) ${readOnly.join(', ')} contain protected Word objects or structural revisions and are read-only. Copy their exact text verbatim without editing.`;
+    }
     if (chunk.paragraphs.some((paragraph) => ['\n', '\r', '\v', '\f'].some((newline) => paragraph.text.includes(newline)))) {
       userContent += '\nNative paragraph line counts, in order (preserve these line and paragraph boundaries): '
         + JSON.stringify(chunk.paragraphs.map((paragraph) => paragraph.text.replace(/\r\n?/g, '\n')
@@ -334,7 +340,7 @@ export async function processChunksParallel(chunks, options) {
         formatContextPrefixFn,
         chunk
       ), options.conversationHistory);
-      if (protectedText?.entries.length) messages.at(-1).content += protectedText.instructions;
+      if (protectedText?.instructions) messages.at(-1).content += protectedText.instructions;
 
       if (review) messages = review.reviewDraftMessages(messages, chunk, reviewIndex);
 
@@ -464,7 +470,7 @@ export async function processChunksParallel(chunks, options) {
 
         const candidate = amendment;
         let restorationError = null;
-        if (amendment && protectedText?.entries.length) {
+        if (amendment && (protectedText?.entries.length || protectedText?.active)) {
           try { amendment = protectedText.restore(amendment); }
           catch (error) { restorationError = error.message; }
         }
@@ -499,6 +505,11 @@ export async function processChunksParallel(chunks, options) {
         }
         if (!check.issues.length) {
           amendment = check.amendment;
+          if (check.preservedReadOnlyParagraphs?.length) {
+            const labels = check.preservedReadOnlyParagraphs.map((item) =>
+              `Paragraph ${item.paragraph}${item.reasons?.length ? ` (${item.reasons.join(', ')})` : ''}`);
+            requestLog(`Preserved ${labels.length} read-only protected paragraph(s) verbatim: ${labels.join('; ')}.`, 'info');
+          }
           requestLog(`Amendment check passed${attempt ? ' after repair' : ''}.`, 'info');
           break;
         }

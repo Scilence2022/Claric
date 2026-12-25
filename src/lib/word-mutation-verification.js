@@ -22,7 +22,10 @@ export async function verifyMutationText(context, range, expected, options = {},
         const mismatches = [];
         if (state.paragraphCount !== 1) mismatches.push(`paragraph count: expected 1, received ${state.paragraphCount}`);
         if (state.text !== wanted) mismatches.push(`prose: ${textMismatchDetail(wanted, state.text)}`);
-        if (state.protectedStructure && !state.fieldOnlyProtection) mismatches.push('unsupported protected structure');
+        if (state.protectedStructure && !state.fieldOnlyProtection) {
+            const reasons = state.protectionReasons?.length ? ` (${state.protectionReasons.join(', ')})` : '';
+            mismatches.push(`unsupported protected structure${reasons}`);
+        }
         if (state.inlineFingerprint !== options.verifiedInlineFingerprint) {
             mismatches.push(`native objects: ${rangeFingerprintDifference(options.verifiedInlineFingerprint, state.inlineFingerprint)}`);
         }
@@ -124,7 +127,10 @@ export async function verifyMutationTextBatch(context, items) {
             const mismatches = [];
             if (state.paragraphCount !== 1) mismatches.push(`paragraph count: expected 1, received ${state.paragraphCount}`);
             if (state.text !== wanted) mismatches.push(`prose: ${textMismatchDetail(wanted, state.text)}`);
-            if (state.protectedStructure && !state.fieldOnlyProtection) mismatches.push('unsupported protected structure');
+            if (state.protectedStructure && !state.fieldOnlyProtection) {
+            const reasons = state.protectionReasons?.length ? ` (${state.protectionReasons.join(', ')})` : '';
+            mismatches.push(`unsupported protected structure${reasons}`);
+        }
             if (state.inlineFingerprint !== options.verifiedInlineFingerprint) {
                 mismatches.push(`native objects: ${rangeFingerprintDifference(options.verifiedInlineFingerprint, state.inlineFingerprint)}`);
             }

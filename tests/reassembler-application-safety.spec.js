@@ -582,8 +582,76 @@ test('inline content-control paragraphs allow surrounding prose edits while bloc
     { trackChangesEnabled: true, log: jest.fn(), chunkRevisionFingerprints: new Map([['block', [blockFp]]]) }
   );
   expect(blocked).toMatchObject({ amendmentsApplied: 0, failedChunkIds: ['block'] });
-  expect(blocked.errors[0]).toMatch(/protected objects cannot be safely edited/);
+  expect(blocked.errors[0]).toMatch(/protected objects cannot be safely edited.*block-sdt/);
   expect(applyTokenMapStrategy).not.toHaveBeenCalled();
+});
+
+test('multi-paragraph chunk skips an uneditable protected paragraph, records diagnostics, and applies remaining editable paragraphs', async () => {
+  const { getNativeTextDiagnostics } = require('../src/lib/native-text-diagnostics.js');
+  const { rangeStructureFingerprint } = require('../src/lib/ooxml-fingerprint.js');
+  const source = ['First editable paragraph.', 'Paragraph with drawing anchor.', 'Third editable paragraph.'];
+  const document = nativeDocument(source);
+  const protectedXml = `<w:document xmlns:w="${W}"><w:body><w:p><w:r><w:t>${source[1]}</w:t></w:r><w:r><w:drawing/></w:r></w:p></w:body></w:document>`;
+  document.paragraphs[1].getOoxml.mockReturnValue({ value: protectedXml });
+  document.contentRanges[1].getOoxml.mockReturnValue({ value: protectedXml });
+  const stagedFingerprints = [
+    rangeStructureFingerprint(paragraphXml(source[0])),
+    rangeStructureFingerprint(protectedXml),
+    rangeStructureFingerprint(paragraphXml(source[2])),
+  ];
+  const log = jest.fn();
+  const onChunkApplied = jest.fn();
+  const contextScope = 987654;
+
+  const result = await applyChunkResults(
+    [{
+      chunkId: 'chunk-0',
+      status: 'fulfilled',
+      amendment: 'First polished paragraph.\nAttempted protected edit.\nThird polished paragraph.',
+      chunk: { id: 'chunk-0', paragraphs: source.map((text, index) => ({ text, revisionFingerprint: stagedFingerprints[index] })) },
+    }],
+    new Map([['chunk-0', '_chunk0']]),
+    {
+      trackChangesEnabled: true,
+      log,
+      onChunkApplied,
+      contextScope,
+      chunkRevisionFingerprints: new Map([['chunk-0', stagedFingerprints]]),
+    }
+  );
+
+  expect(result).toMatchObject({ amendmentsApplied: 1, failedChunkIds: [], errors: [] });
+  expect(result.skippedParagraphs).toHaveLength(1);
+  expect(result.skippedParagraphs[0]).toMatch(/Chunk chunk-0: Paragraph 2:.*drawing/);
+  expect(document.states.map((state) => state.text)).toEqual([
+    'First polished paragraph.',
+    'Paragraph with drawing anchor.',
+    'Third polished paragraph.',
+  ]);
+  expect(applyTokenMapStrategy).toHaveBeenCalledTimes(2);
+  expect(onChunkApplied).toHaveBeenCalledWith('chunk-0', expect.objectContaining({
+    applied: true,
+    noChange: false,
+    skippedParagraphs: [expect.stringMatching(/Paragraph 2:.*drawing/)],
+  }));
+  const diagnostics = getNativeTextDiagnostics(contextScope);
+  expect(diagnostics.length).toBeGreaterThanOrEqual(1);
+  expect(diagnostics.at(-1)).toMatchObject({ phase: 'preflight', mismatch: 'protected structure (drawing)' });
+});
+
+test('readChunkSnapshot preserves uneditable and protectionReasons metadata for recovery actions', async () => {
+  const { readChunkSnapshot } = require('../src/lib/reassembler.js');
+  const source = ['Editable.', 'Has pPrChange.'];
+  const document = nativeDocument(source);
+  const pPrXml = `<w:document xmlns:w="${W}"><w:body><w:p><w:pPr><w:pPrChange/></w:pPr><w:r><w:t>${source[1]}</w:t></w:r></w:p></w:body></w:document>`;
+  document.paragraphs[1].getOoxml.mockReturnValue({ value: pPrXml });
+
+  const snapshot = await readChunkSnapshot(
+    { id: 'c0', paragraphs: source.map((text, index) => ({ index, text })) },
+    '_c0'
+  );
+  expect(snapshot.paragraphs[0]).toMatchObject({ uneditable: false, protectionReasons: [] });
+  expect(snapshot.paragraphs[1]).toMatchObject({ uneditable: true, protectedStructure: true, fieldOnlyProtection: false, protectionReasons: ['pPrChange'] });
 });
 
 test('re-anchoring skips a duplicate-text prefix whose fingerprint mismatches and anchors on the matching copy', async () => {

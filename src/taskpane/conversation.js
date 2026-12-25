@@ -1336,7 +1336,10 @@ export function createConversation(deps) {
                     msg.setStatus(
                         `Done: ${applicationResult.amendmentsApplied} amendment(s), ` +
                         `${applicationResult.commentsInserted} comment(s) across ${outcome.chunks.length} section(s).` +
-                        (applyErrors.length ? ` ${applyErrors.length} section(s) skipped — see activity log.` : '')
+                        (applyErrors.length ? ` ${applyErrors.length} section(s) skipped — see activity log.` : '') +
+                        (applicationResult.skippedParagraphs?.length
+                            ? ` ${applicationResult.skippedParagraphs.length} protected paragraph(s) left untouched — see activity log.`
+                            : '')
                     );
                     msg.addCitationPills(outcome.chunks.map(chunkCitation), (searchText) => {
                         actions.revealTextSnippet(turnDeps, searchText);
