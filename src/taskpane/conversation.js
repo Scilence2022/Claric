@@ -781,8 +781,8 @@ export function routeTurn(text, {
     if (looksLikeCleanupIntent(trimmed)) {
         return scopedCleanupTurn(trimmed, selectionPresent && textSelected && !hasMultiCellTableRegion);
     }
-    // Explicit selected-text edits (including beginner examples) must not
-    // expand to the full document if the live selection disappears.
+    // Explicit selected-text edits must not expand to the full document if
+    // the live selection disappears.
     if (requestScope === 'selection' && !textSelected && !hasMultiCellTableRegion && !looksLikeQuestion(trimmed)
         && (requestsDateTextEdit(intentText(trimmed))
             || (explicitScope === 'selection' && (!selectionPresent || /\bselected\s+(?:text|paragraphs?|passage|content)\b/i.test(trimmed))

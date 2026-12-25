@@ -26,7 +26,7 @@ test('five compact examples prefill only, format prompt is explicit, and existin
     expect(buttons).toHaveLength(5);
     expect(buttons[0].textContent).toContain('Polish writing');
     buttons[0].click();
-    expect(textarea.value).toContain('selected text');
+    expect(textarea.value).toContain('entire document');
     buttons[4].click();
     expect(textarea.value).toMatch(/all tables in the entire document.*three-line tables.*alignment of all body paragraphs to justified/);
     expect(onSubmit).not.toHaveBeenCalled();
@@ -81,10 +81,13 @@ test('connection and live scope hints are independent from editing preferences',
 });
 
 test.each(WELCOME_EXAMPLES.filter((example) => ['polish', 'proofread', 'translate'].includes(example.id)))(
-    '$label remains a selection edit even when selection is lost',
+    '$label edits the whole document and never needs a text selection',
     ({ prompt }) => {
-        for (const ctx of [{ hasSelection: true }, { hasSelection: false }, { hasSelection: true, hasImageSelection: true, hasTextSelection: false }]) {
-            expect(routeTurn(prompt, ctx).type).toBe(TURN_TYPE.SELECTION_EDIT);
+        expect(prompt).not.toMatch(/selected/i);
+        for (const ctx of [{ hasSelection: false }, { hasSelection: true }, { hasSelection: true, hasImageSelection: true, hasTextSelection: false }]) {
+            const turn = routeTurn(prompt, ctx);
+            expect([TURN_TYPE.DOC_EDIT, TURN_TYPE.COMPOUND]).toContain(turn.type);
+            expect(turn.scope).not.toBe('selection');
         }
     },
 );
