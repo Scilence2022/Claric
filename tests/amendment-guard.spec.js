@@ -272,3 +272,32 @@ describe('applyEditScope', () => {
     expect(all.map((r) => r.deletedParagraphs)).toEqual([0, 0]);
   });
 });
+
+describe('read-only protected paragraph handling', () => {
+  const { checkChunkAmendment } = require('../src/lib/amendment-guard.js');
+
+  test('restores verbatim text when an uneditable paragraph is edited in place and rejects deleting it', () => {
+    const chunk = {
+      paragraphs: [
+        { text: 'Editable opening paragraph.' },
+        { text: 'Protected paragraph with drawing.', uneditable: true, protectionReasons: ['drawing'] },
+        { text: 'Editable closing paragraph.' },
+      ],
+    };
+    const checked = checkChunkAmendment(
+      chunk,
+      'Polished opening paragraph.\nAccidentally altered protected paragraph.\nPolished closing paragraph.'
+    );
+    expect(checked.valid).toBe(true);
+    expect(checked.amendment.split('\n')).toEqual([
+      'Polished opening paragraph.',
+      'Protected paragraph with drawing.',
+      'Polished closing paragraph.',
+    ]);
+    expect(checked.preservedReadOnlyParagraphs).toEqual([{ paragraph: 2, reasons: ['drawing'] }]);
+
+    const deleted = checkChunkAmendment(chunk, 'Polished opening paragraph.\nPolished closing paragraph.');
+    expect(deleted.valid).toBe(false);
+    expect(deleted.issues.join(' ')).toMatch(/Paragraph 2.*cannot be deleted/);
+  });
+});

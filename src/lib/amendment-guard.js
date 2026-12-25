@@ -244,7 +244,7 @@ export function checkChunkAmendment(chunk, amendment, { preserveNbsp = false, in
   if (beforeChars && afterChars < beforeChars * 0.3) {
     issues.push('Output appears truncated (less than 30% of the source). Return the complete amended section, including unchanged paragraphs.');
   }
-  const alignment = original.length === amended.length && paragraphs.some((p) => p.hasRevisions || p.protectedSpans?.length)
+  const alignment = original.length === amended.length && paragraphs.some((p) => p.hasRevisions || p.protectedSpans?.length || p.uneditable)
     ? original.map((_text, index) => ({ type: 'keep', origIdx: index, newIdx: index }))
     : alignParagraphs(original, amended);
   if (preserveNbsp) {
@@ -252,6 +252,7 @@ export function checkChunkAmendment(chunk, amendment, { preserveNbsp = false, in
       if (op.type === 'keep') amended[op.newIdx] = preserveNonBreakingSpaces(original[op.origIdx], amended[op.newIdx]);
     }
   }
+  const preservedReadOnlyParagraphs = [];
   let anchor = -1;
   for (const op of alignment) {
     if (op.type === 'delete') {
@@ -260,6 +261,15 @@ export function checkChunkAmendment(chunk, amendment, { preserveNbsp = false, in
         issues.push(`Paragraph ${op.origIdx + 1} cannot be deleted or replaced structurally (${paragraph.inTable ? 'table content' : 'unresolved revisions'}). Preserve it and edit its text in place.`);
       }
       if (paragraph.protectedSpans?.length) issues.push(`Paragraph ${op.origIdx + 1} contains native fields or equations. Keep this paragraph and its protected content intact.`);
+      if (paragraph.uneditable) issues.push(`Paragraph ${op.origIdx + 1} contains protected Word objects or structural revisions and cannot be deleted. Keep it verbatim.`);
+    } else if (op.type === 'keep' && paragraphs[op.origIdx].uneditable) {
+      if (amended[op.newIdx] !== original[op.origIdx]) {
+        amended[op.newIdx] = original[op.origIdx];
+        preservedReadOnlyParagraphs.push({
+          paragraph: op.origIdx + 1,
+          reasons: paragraphs[op.origIdx].protectionReasons || [],
+        });
+      }
     } else if (op.type === 'keep' && paragraphs[op.origIdx].protectedSpans?.length
         && textEditHunks(original[op.origIdx], amended[op.newIdx], paragraphs[op.origIdx].protectedSpans)
           .some((hunk) => touchesProtectedSpan(hunk, paragraphs[op.origIdx].protectedSpans))) {
@@ -269,5 +279,10 @@ export function checkChunkAmendment(chunk, amendment, { preserveNbsp = false, in
     }
     if (op.origIdx !== undefined) anchor = op.origIdx;
   }
-  return { valid: issues.length === 0, issues, amendment: amended.join('\n') };
+  return {
+    valid: issues.length === 0,
+    issues,
+    amendment: amended.join('\n'),
+    ...(preservedReadOnlyParagraphs.length ? { preservedReadOnlyParagraphs } : {}),
+  };
 }

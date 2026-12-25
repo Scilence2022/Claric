@@ -26,6 +26,7 @@ import { validateWhitespaceCleanup } from './whitespace-cleanup.js';
 import { preflightRevisionDiffBatch, getRevisionDiffBatchTools } from './word-diff/revision-diff-loader.js';
 import { NATIVE_PARAGRAPH_BATCH_SIZE, readNativeParagraphs } from './native-paragraph-reader.js';
 import { rangeFingerprintDifference } from './ooxml-fingerprint.js';
+import { recordNativeTextMismatch } from './native-text-diagnostics.js';
 
 /** Bounded write batch sizes: amortizes IPC round-trips and Word layout passes
  *  while keeping each sync small enough that Word and the taskpane stay responsive. */
@@ -151,7 +152,7 @@ async function _readParagraphStates(context, paraItems) {
 async function _applyParagraphLevelAmendment(context, range, amendedText, trackChangesEnabled, lineDiffEnabled, log, preloaded = null,
   { whitespaceOnly = false, expectedTexts = null, contextScope = undefined,
     progress = { report: () => {}, appliedParagraphs: 0, mutationAttempted: false, pendingVerification: false, pendingStructuralWrites: false,
-      stage: 'paragraph read' } } = {}) {
+      stage: 'paragraph read', skippedParagraphs: [] } } = {}) {
   let allParaItems;
   let inTable;
   let revisionStates;
@@ -246,7 +247,7 @@ async function _applyParagraphLevelAmendment(context, range, amendedText, trackC
   // a substantial rewrite falls below the fuzzy alignment threshold. A
   // delete+insert interpretation would otherwise touch its revision marks.
   /** @type {Array<{type: 'keep'|'delete'|'insert', origIdx?: number, newIdx?: number}>} */
-  const alignment = origTexts.length === amendedLines.length && (whitespaceOnly || states.some((s) => s.hasRevisions || s.protectedSpans?.length))
+  const alignment = origTexts.length === amendedLines.length && (whitespaceOnly || states.some((s) => s.hasRevisions || s.protectedSpans?.length || s.protectedStructure))
     ? origTexts.map((_text, index) => ({ type: 'keep', origIdx: index, newIdx: index }))
     : _alignParagraphs(origTexts, amendedLines);
   if (alignment.some((op) => op.type === 'delete' && states[op.origIdx].hasRevisions)) {
@@ -254,6 +255,9 @@ async function _applyParagraphLevelAmendment(context, range, amendedText, trackC
   }
   if (alignment.some((op) => op.type === 'delete' && states[op.origIdx].protectedSpans?.length)) {
     throw new RevisionSafetyError('Cannot delete a paragraph containing native fields through a prose amendment. Preserve its field results.');
+  }
+  if (alignment.some((op) => op.type === 'delete' && states[op.origIdx].protectedStructure && !states[op.origIdx].fieldOnlyProtection)) {
+    throw new RevisionSafetyError('Cannot delete a paragraph containing structural revisions or protected objects through a prose amendment.');
   }
   let structuralAnchor = 0;
   for (const op of alignment) {
@@ -288,10 +292,12 @@ async function _applyParagraphLevelAmendment(context, range, amendedText, trackC
     for (const op of batch) contentStates.set(op.origIdx,
       resolveRevisionRead(changedParaRanges.get(op.origIdx), contentReads.get(op.origIdx), { paragraph: true, singleParagraphContent: true }));
   }
+  const skippedProtectedIndices = new Set();
   if (changedParaRanges.size > 0) {
     // Validate every native content range before the first write. Paragraph
     // exports and content-range exports can differ at their end boundaries;
     // a mismatch must not leave the earlier reverse-order edits half applied.
+    const skippedProtectedDetails = [];
     const preflightItems = [];
     for (const [index, read] of contentReads) {
       if (!read) continue;
@@ -300,7 +306,19 @@ async function _applyParagraphLevelAmendment(context, range, amendedText, trackC
         throw new RevisionSafetyError(`Paragraph ${index + 1}: native content differs from the staged baseline. Draft a new proposal.`);
       }
       if (state.protectedStructure && !state.fieldOnlyProtection) {
-        throw new RevisionSafetyError(`Paragraph ${index + 1}: structural revisions or protected objects cannot be safely edited in place.`);
+        const reasons = state.protectionReasons?.length ? ` (${state.protectionReasons.join(', ')})` : '';
+        const detail = `Paragraph ${index + 1}: structural revisions or protected objects cannot be safely edited in place${reasons}.`;
+        try {
+          recordNativeTextMismatch(read, state, {
+            phase: 'preflight',
+            expectedText: origTexts[index],
+            mismatch: `protected structure${reasons}`,
+            contextScope,
+          });
+        } catch { /* diagnostics must not mask preflight handling */ }
+        skippedProtectedIndices.add(index);
+        skippedProtectedDetails.push(detail);
+        continue;
       }
       const op = alignment.find((item) => item.type === 'keep' && item.origIdx === index);
       const after = _paragraphTargetText(amendedLines[op.newIdx], whitespaceOnly);
@@ -317,6 +335,22 @@ async function _applyParagraphLevelAmendment(context, range, amendedText, trackC
         preloadedState: state,
         preloadedRead: read,
       });
+    }
+    const hasStructuralOps = alignment.some((op) => op.type === 'delete'
+      || (op.type === 'insert' && amendedLines[op.newIdx].trim() !== ''));
+    if (skippedProtectedIndices.size > 0) {
+      if (preflightItems.length === 0 && !hasStructuralOps) {
+        throw new RevisionSafetyError(skippedProtectedDetails[0]);
+      }
+      for (const index of skippedProtectedIndices) {
+        changedParaRanges.delete(index);
+      }
+      for (const detail of skippedProtectedDetails) {
+        log(`Skipped ${detail} Remaining editable paragraph(s) will still be applied.`, 'warning');
+      }
+      if (Array.isArray(progress.skippedParagraphs)) {
+        progress.skippedParagraphs.push(...skippedProtectedDetails);
+      }
     }
     if (preflightItems.length > 0) {
       await preflightRevisionDiffBatch(context, preflightItems, log);
@@ -415,6 +449,7 @@ async function _applyParagraphLevelAmendment(context, range, amendedText, trackC
         const targetText = _paragraphTargetText(newText, whitespaceOnly);
 
         if (comparableText(origText) !== comparableText(newText)) {
+          if (skippedProtectedIndices.has(op.origIdx)) continue;
           const paraRange = changedParaRanges.get(op.origIdx);
           const diffGranularity = whitespaceOnly ? 'character' : lineDiffEnabled ? 'sentence'
             : hasCjk(origText) || hasCjk(newText) ? 'character' : 'word';
@@ -775,7 +810,12 @@ export async function readChunkSnapshot(chunk, bookmarkName) {
     }
     const paragraphs = visible.map(({ state, index }, i) => ({
       ...chunk.paragraphs[i], text: state.text, revisionFingerprint: state.fingerprint,
-      hasRevisions: state.hasRevisions, protectedSpans: state.protectedSpans || [],
+      hasRevisions: state.hasRevisions,
+      protectedStructure: state.protectedStructure,
+      fieldOnlyProtection: state.fieldOnlyProtection,
+      protectionReasons: state.protectionReasons || [],
+      uneditable: Boolean(state.protectedStructure && !state.fieldOnlyProtection),
+      protectedSpans: state.protectedSpans || [],
       tokenEstimate: Math.ceil(state.text.length / 4), inTable: inTable[index],
     }));
     return { ...chunk, paragraphs, tokenCount: Math.ceil(paragraphs.reduce((n, p) => n + p.text.length, 0) / 4) };
@@ -962,7 +1002,7 @@ function _multiParagraphFallbackError(paraErr) {
  * @returns {Promise<{amendmentsApplied: number, commentsInserted: number, noChangeCount: number,
  *   errors: string[], appliedChunkIds: string[], attemptedChunkIds: string[], failedChunkIds: string[],
  *   partialChunkIds: string[], uncertainChunkIds: string[], appliedParagraphs: number, interrupted: boolean,
- *   halted: boolean, skippedChunkIds: string[]}>}
+ *   halted: boolean, skippedChunkIds: string[], skippedParagraphs: string[]}>}
  */
 export async function applyChunkResults(results, bookmarkMap, options) {
   const {
@@ -1000,6 +1040,7 @@ export async function applyChunkResults(results, bookmarkMap, options) {
   let interrupted = false;
   const halted = false; // Kept for callers consuming older application results.
   const skippedChunkIds = [];
+  const skippedParagraphs = [];
 
   // Collect rejected/cancelled errors for reporting
   for (const result of results) {
@@ -1037,7 +1078,7 @@ export async function applyChunkResults(results, bookmarkMap, options) {
       // Progress display failures must never interrupt Word mutations.
       try { onProgress({ chunkId: result.chunkId, stage: progress.stage, appliedParagraphs: progress.appliedParagraphs }); } catch (_err) { /* UI only */ }
     }, appliedParagraphs: 0, mutationAttempted: false, pendingVerification: false, pendingStructuralWrites: false,
-      stage: 'bookmark and source read' };
+      stage: 'bookmark and source read', skippedParagraphs: [] };
     progress.report();
     try {
       let chunkApplied = false;
@@ -1168,15 +1209,27 @@ export async function applyChunkResults(results, bookmarkMap, options) {
         }
       });
 
+      if (progress.skippedParagraphs.length) {
+        skippedParagraphs.push(...progress.skippedParagraphs.map((detail) => `Chunk ${result.chunkId}: ${detail}`));
+      }
       if (chunkApplied) {
         amendmentsApplied++;
         appliedChunkIds.push(result.chunkId);
-        log(`Chunk ${result.chunkId}: amendment applied`, 'info');
+        log(
+          progress.skippedParagraphs.length
+            ? `Chunk ${result.chunkId}: amendment applied (${progress.skippedParagraphs.length} protected paragraph(s) skipped)`
+            : `Chunk ${result.chunkId}: amendment applied`,
+          progress.skippedParagraphs.length ? 'warning' : 'info'
+        );
       } else {
         log(`Chunk ${result.chunkId}: no changes needed`, 'info');
       }
       completedChunkIds.add(result.chunkId);
-      await notifyChunkApplied(result.chunkId, { applied: chunkApplied, noChange: !chunkApplied });
+      await notifyChunkApplied(result.chunkId, {
+        applied: chunkApplied,
+        noChange: !chunkApplied,
+        ...(progress.skippedParagraphs.length ? { skippedParagraphs: progress.skippedParagraphs } : {}),
+      });
     } catch (err) {
       const partial = progress.appliedParagraphs > 0;
       const uncertain = !!(err.mutationAttempted || progress.pendingVerification || progress.pendingStructuralWrites
@@ -1300,7 +1353,7 @@ export async function applyChunkResults(results, bookmarkMap, options) {
   }
 
   return { amendmentsApplied, commentsInserted, noChangeCount, errors, appliedChunkIds, attemptedChunkIds,
-    failedChunkIds, partialChunkIds, uncertainChunkIds, appliedParagraphs, interrupted, halted, skippedChunkIds };
+    failedChunkIds, partialChunkIds, uncertainChunkIds, appliedParagraphs, interrupted, halted, skippedChunkIds, skippedParagraphs };
 }
 
 /**

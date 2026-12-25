@@ -42,6 +42,7 @@ export function projectNativeText(state, value, { trimEnd = false } = {}) {
     const includeCodes = hasNativeFieldCodes(native);
     const offsets = [0];
     const linkCodes = [];
+    const sdtDelimiters = [];
     let position = 0;
     let text = '';
     const tokens = [];
@@ -55,8 +56,43 @@ export function projectNativeText(state, value, { trimEnd = false } = {}) {
         while (last >= 0 && !tokens[last].text) last--;
         if (last >= 0) tokens[last] = { ...tokens[last], text: tokens[last].text.replace(/\n$/, '') };
     }
-    for (const token of tokens) {
+    const nextVisibleStartsWithLt = (index) => {
+        for (let i = index + 1; i < tokens.length; i++) {
+            if (tokens[i].code !== undefined) {
+                if (includeCodes) return false;
+                continue;
+            }
+            if (tokens[i].text) return normalizeWordText(tokens[i].text).startsWith('<');
+            if (tokens[i].sdtEnd) return false;
+        }
+        return false;
+    };
+    for (let tokenIndex = 0; tokenIndex < tokens.length; tokenIndex++) {
+        const token = tokens[tokenIndex];
         const visible = normalizeWordText(token.text);
+        if (token.sdtStart) {
+            // Windows Word reviewed text wraps inline content controls (such as
+            // Citavi placeholders) in '<' and '>' delimiters. Match them only
+            // in balanced pairs at actual inline w:sdt boundaries.
+            const matched = native[position] === '<'
+                && (!nextVisibleStartsWithLt(tokenIndex) || native.startsWith('<<', position))
+                ? '<' : '';
+            sdtDelimiters.push(Boolean(matched));
+            if (matched) {
+                offsets[position + 1] = text.length;
+                position += 1;
+            }
+            continue;
+        }
+        if (token.sdtEnd) {
+            const expected = sdtDelimiters.pop() ? '>' : '';
+            if (expected && !native.startsWith(expected, position)) return null;
+            if (expected) {
+                offsets[position + 1] = text.length;
+                position += 1;
+            }
+            continue;
+        }
         const codes = token.code === undefined ? [] : [token.code, ...(token.codeAlternatives || [])];
         const choices = token.linkEnd ? [linkCodes.pop() ? normalizeWordText(token.code) : ''] : token.code !== undefined
             ? includeCodes ? codes.map(normalizeWordText) : ['']
@@ -175,6 +211,7 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
                         return { text, segments: [], nativeTokens: [{ text }], paragraphCount: 1,
                             hasRevisions: states.some((state) => state.hasRevisions), hasHiddenContent: true,
                             protectedStructure: true, fieldOnlyProtection: false,
+                            protectionReasons: ['toc'],
                             protectedSpans: [{ start: 0, end: text.length }],
                             fingerprint: includeFingerprint ? JSON.stringify([rangeStructureFingerprintFromRoot(root), text]) : null };
                     }
@@ -201,6 +238,7 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
     let hasRevisions = false;
     let protectedStructure = false;
     let nonFieldProtection = false;
+    const protectionReasons = new Set();
     let hasHiddenContent = false;
     let paragraphCount = 0;
     let text = '';
@@ -214,6 +252,8 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
     const rememberInline = (element) => inlineObjects.push(inlineElementFingerprint(element));
     /** @type {Element[]} */
     const inlineSdtCandidates = [];
+    /** @type {Set<Element>} */
+    const visitedInlineSdts = new Set();
     /** @type {Set<Element>} */
     const verifiedInlineSdts = new Set();
     // Word's reviewed text may serialize a w:hyperlink as a HYPERLINK field.
@@ -246,11 +286,24 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
         const name = element.localName;
         if (REVISIONS.has(name)) hasRevisions = true;
         const parent = element.parentElement?.localName;
-        if (PROTECTED.has(name) || (name === 'del' && ['rPr', 'pPr'].includes(parent))
-            || (['ins', 'del'].includes(name) && ['trPr', 'tcPr'].includes(parent))) {
+        const delInPr = name === 'del' && ['rPr', 'pPr'].includes(parent);
+        const tableRev = ['ins', 'del'].includes(name) && ['trPr', 'tcPr'].includes(parent);
+        if (PROTECTED.has(name) || delInPr || tableRev) {
             protectedStructure = true;
             if (name === 'sdt' && isInlineSdt(element, body)) inlineSdtCandidates.push(element);
-            else if (!['fldChar', 'fldSimple'].includes(name)) nonFieldProtection = true;
+            else if (!['fldChar', 'fldSimple'].includes(name)) {
+                nonFieldProtection = true;
+                if (delInPr) {
+                    protectionReasons.add(parent === 'rPr' && element.parentElement?.parentElement?.localName === 'pPr'
+                        ? 'deleted-paragraph-mark' : `del-in-${parent}`);
+                } else if (tableRev) {
+                    protectionReasons.add(`${name}-in-${parent}`);
+                } else if (name === 'sdt') {
+                    protectionReasons.add('block-sdt');
+                } else {
+                    protectionReasons.add(name);
+                }
+            }
         }
     }
     function walk(element) {
@@ -266,7 +319,10 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
                 alternatives: [math.nativeText, mathTextState(element, true).nativeText].filter((value) => value !== null) });
             protectedSpans.push({ start, end: text.length });
             protectedStructure = true;
-            if (math.nativeText === null) nonFieldProtection = true;
+            if (math.nativeText === null) {
+                nonFieldProtection = true;
+                protectionReasons.add('unsupported-math');
+            }
             boundary = true;
             return;
         }
@@ -337,18 +393,26 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
         }
         if (name === 'sdt') {
             const inline = isInlineSdt(element, body);
-            if (inline) rememberInline(element);
+            if (inline) {
+                visitedInlineSdts.add(element);
+                rememberInline(element);
+            }
             const start = text.length;
+            const sdtStartIdx = inline ? nativeTokens.length : -1;
+            if (inline) nativeTokens.push({ text: '', sdtStart: true });
             boundary = true;
             for (const child of Array.from(element.children)) walk(child);
             if (inline) {
                 if (text.length > start) {
+                    nativeTokens.push({ text: '', sdtEnd: true });
                     while (protectedSpans.length && protectedSpans[protectedSpans.length - 1].start >= start
                         && protectedSpans[protectedSpans.length - 1].end <= text.length) protectedSpans.pop();
                     protectedSpans.push({ start, end: text.length });
                     verifiedInlineSdts.add(element);
                 } else {
+                    nativeTokens.splice(sdtStartIdx, 1);
                     nonFieldProtection = true;
+                    protectionReasons.add('empty-inline-sdt');
                 }
             }
             boundary = true;
@@ -382,7 +446,12 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
     // pkg:xmlData is a wrapper, not a Word element.
     if (body.namespaceURI === W) walk(body);
     else for (const child of Array.from(body.children)) walk(child);
-    if (inlineSdtCandidates.some((sdt) => !verifiedInlineSdts.has(sdt))) nonFieldProtection = true;
+    if (inlineSdtCandidates.some((sdt) => !verifiedInlineSdts.has(sdt))) {
+        nonFieldProtection = true;
+        if (inlineSdtCandidates.some((sdt) => !visitedInlineSdts.has(sdt))) {
+            protectionReasons.add('hidden-inline-sdt');
+        }
+    }
     for (const start of fields) protectedSpans.push({ start, end: text.length });
     // TOC titles and page numbers are generated field results, including
     // entries whose paragraph export omits the outer multi-paragraph field.
@@ -397,6 +466,7 @@ export function revisionTextState(ooxml, { paragraph = false, currentText = null
         reviewedDeletions: paragraph && paragraphCount === 1 && scopeParagraph && !protectedStructure && !protectedSpans.length
             && hasHiddenContent ? deletedRuns : null,
         protectedSpans, fieldOnlyProtection: protectedStructure && !nonFieldProtection,
+        protectionReasons: [...protectionReasons],
         fingerprint: structure && linkedTargets.length ? JSON.stringify([structure, linkedTargets]) : structure };
 }
 
@@ -444,7 +514,7 @@ export function resolveRevisionRead(range, read, options = {}) {
         try { if (typeof range.text === 'string') paragraphText = range.text; } catch { /* not loaded */ }
     }
     return read ? revisionTextState(read.value, { ...options, paragraphText, currentText: read.currentText?.value }) : { text: range.text || '', hasRevisions: false,
-        fingerprint: null, protectedStructure: false };
+        fingerprint: null, protectedStructure: false, fieldOnlyProtection: false, protectionReasons: [] };
 }
 
 /** Load read-back code before queuing writes, so a missing asset is read-only. */

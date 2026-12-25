@@ -38,3 +38,15 @@ test('bookmark cleanup failure preserves the verified application result and rep
     expect(report.message).toContain('applied and verified');
     expect(report.message).toContain('Follow-up error: Bookmark cleanup failed');
 });
+
+test('skipped protected paragraphs downgrade applied recovery report to warning and explain what remained untouched', () => {
+    const report = describeSectionRecovery('chunk-0', 'force', {
+        amendmentsApplied: 1,
+        appliedParagraphs: 14,
+        skippedParagraphs: ['Chunk chunk-0: Paragraph 24: structural revisions or protected objects cannot be safely edited in place (drawing).'],
+    });
+    expect(report).toMatchObject({ outcome: 'applied', level: 'warning' });
+    expect(report.message).toContain('14 paragraph edit(s) verified');
+    expect(report.message).toContain('1 protected paragraph(s) left untouched');
+    expect(report.message).toContain('Paragraph 24');
+});

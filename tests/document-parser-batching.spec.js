@@ -154,3 +154,19 @@ test('cancellation during a failed sync stops before retrying any paragraph', as
     await expect(parseDocument({ signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' });
     expect(items.every((item) => item.getOoxml.mock.calls.length === 1)).toBe(true);
 });
+
+test('marks non-field protected paragraphs as uneditable with diagnostic reasons while keeping inline SDTs editable', async () => {
+    const { items } = mockDocument(['Plain text.', 'Cited text1.', 'Has formatting rev.'], { inTable: () => false });
+    items[1].getOoxml.mockImplementation(() => ({
+        value: `<w:document xmlns:w="${W}"><w:body><w:p><w:r><w:t>Cited text</w:t></w:r><w:sdt><w:sdtPr/><w:sdtContent><w:r><w:t>1</w:t></w:r></w:sdtContent></w:sdt><w:r><w:t>.</w:t></w:r></w:p></w:body></w:document>`,
+    }));
+    items[2].getOoxml.mockImplementation(() => ({
+        value: `<w:document xmlns:w="${W}"><w:body><w:p><w:pPr><w:pPrChange/></w:pPr><w:r><w:t>Has formatting rev.</w:t></w:r></w:p></w:body></w:document>`,
+    }));
+
+    const model = await parseDocument();
+
+    expect(model.paragraphs[0]).toMatchObject({ uneditable: false, protectedStructure: false, protectionReasons: [] });
+    expect(model.paragraphs[1]).toMatchObject({ uneditable: false, protectedStructure: true, fieldOnlyProtection: true, protectionReasons: [] });
+    expect(model.paragraphs[2]).toMatchObject({ uneditable: true, protectedStructure: true, fieldOnlyProtection: false, protectionReasons: ['pPrChange'] });
+});

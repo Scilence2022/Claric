@@ -628,7 +628,8 @@ function preparePlanFromState(state, read, before, after, options) {
     }
     if (!state.hasRevisions && !options.nativeTargets && !state.protectedSpans.length) return null;
     if (!state.fingerprint || (state.protectedStructure && !state.fieldOnlyProtection)) {
-        throw new RevisionSafetyError('Structural revisions or protected objects prevent this edit.');
+        const reasons = state.protectionReasons?.length ? ` (${state.protectionReasons.join(', ')})` : '';
+        throw new RevisionSafetyError(`Structural revisions or protected objects prevent this edit${reasons}.`);
     }
     const plannedState = { ...state, text: comparable(state.text) };
     const expected = comparable(after);

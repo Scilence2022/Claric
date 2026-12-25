@@ -7,12 +7,16 @@ export function describeSectionRecovery(id, mode, result = null, error = null) {
     const failed = result?.failedChunkIds?.includes(id) || result?.errors?.length;
     const uncertain = result?.uncertainChunkIds?.includes(id) || error?.mutationAttempted;
     const partial = result?.partialChunkIds?.includes(id) || verified > 0;
+    const skippedParagraphs = Array.isArray(result?.skippedParagraphs) ? result.skippedParagraphs : [];
     const reason = [error?.message || (error ? String(error) : ''), ...(result?.errors || [])].filter(Boolean).join(' ');
     let outcome;
     let message;
     if (!failed && !uncertain && result?.amendmentsApplied > 0) {
         outcome = 'applied';
         message = `${action} succeeded for ${section}: the proposal was applied and verified.` + (verified ? ` ${count}` : '');
+        if (skippedParagraphs.length) {
+            message += ` ${skippedParagraphs.length} protected paragraph(s) left untouched: ${skippedParagraphs.join(' ')}`;
+        }
     } else if (!failed && !uncertain && result?.noChangeCount > 0) {
         outcome = 'no-change';
         message = `${action} completed for ${section}: no changes were needed; the current text already matches the proposal.`;
@@ -30,7 +34,7 @@ export function describeSectionRecovery(id, mode, result = null, error = null) {
         message = `${action} failed for ${section}. ${count} No successful completion was verified.`;
     }
     if (reason) message += ` ${['applied', 'no-change'].includes(outcome) ? 'Follow-up error' : 'Reason'}: ${reason}`;
-    return { outcome, message, level: ['applied', 'no-change'].includes(outcome) && !error ? 'success' : 'warning' };
+    return { outcome, message, level: ['applied', 'no-change'].includes(outcome) && !error && !skippedParagraphs.length ? 'success' : 'warning' };
 }
 
 /** Keep the activity log and visible/persisted card report in agreement. */

@@ -126,6 +126,10 @@ export function inferHeadingLevel(text) {
  * @property {string|null} listString - List bullet/number string
  * @property {number} listLevel - List nesting level
  * @property {boolean} inTable - Whether paragraph is inside a table
+ * @property {boolean} [protectedStructure] - Whether paragraph OOXML contains protected objects or structural revisions
+ * @property {boolean} [fieldOnlyProtection] - Whether all protected structure in this paragraph is field/inline-SDT/equation-only
+ * @property {string[]} [protectionReasons] - Diagnostic labels for non-field protected structures
+ * @property {boolean} [uneditable] - True when protectedStructure cannot be safely edited in place
  * @property {Array<{start: number, end: number}>} [protectedSpans] - Immutable native field results in current text
  * @property {number} tokenEstimate - Estimated tokens (chars/4)
  */
@@ -229,11 +233,16 @@ export async function parseDocument({ signal, skipTableContent = false } = {}) {
             }
             const tokenEst = revisionState ? estimateTokenCount(text) : 0;
 
+            const uneditable = Boolean(revisionState?.protectedStructure && !revisionState?.fieldOnlyProtection);
             const parsedPara = {
                 index: i,
                 text,
                 revisionFingerprint: revisionState?.fingerprint ?? null,
                 hasRevisions: revisionState?.hasRevisions ?? false,
+                protectedStructure: revisionState?.protectedStructure ?? false,
+                fieldOnlyProtection: revisionState?.fieldOnlyProtection ?? false,
+                protectionReasons: revisionState?.protectionReasons || [],
+                uneditable,
                 protectedSpans: revisionState?.protectedSpans || [],
                 headingLevel,
                 style,

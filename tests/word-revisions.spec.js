@@ -260,15 +260,42 @@ test('inline content controls expose immutable protected spans while block, empt
     });
     expect(projectNativeText(citationState, 'Longevity\u0013 ADDIN ZOTERO_ITEM \u00141–8\u0015.').text).toBe('Longevity1–8.');
 
-    // Block-level, empty, deleted, or drawing-bearing SDTs must remain non-editable.
-    for (const nonEditable of [
-        wrap('<w:sdt><w:sdtPr><w:id w:val="1"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>Block control.</w:t></w:r></w:p></w:sdtContent></w:sdt>'),
-        wrap('<w:p><w:r><w:t>Before</w:t></w:r><w:sdt><w:sdtPr/><w:sdtContent/></w:sdt><w:r><w:t> after.</w:t></w:r></w:p>'),
-        wrap('<w:p><w:r><w:t>Before</w:t></w:r><w:del><w:sdt><w:sdtContent><w:r><w:delText>1–8</w:delText></w:r></w:sdtContent></w:sdt></w:del><w:r><w:t>.</w:t></w:r></w:p>'),
-        inlineSdt('Placeholder-1', '<w:r><w:drawing/><w:t>1–8</w:t></w:r>'),
-    ]) {
-        expect(revisionTextState(nonEditable)).toMatchObject({ protectedStructure: true, fieldOnlyProtection: false });
+    // Block-level, empty, deleted, or drawing-bearing SDTs must remain non-editable
+    // and report concrete diagnostic reasons without exposing document text.
+    const expectedNonEditable = [
+        [wrap('<w:sdt><w:sdtPr><w:id w:val="1"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>Block control.</w:t></w:r></w:p></w:sdtContent></w:sdt>'), ['block-sdt']],
+        [wrap('<w:p><w:r><w:t>Before</w:t></w:r><w:sdt><w:sdtPr/><w:sdtContent/></w:sdt><w:r><w:t> after.</w:t></w:r></w:p>'), ['empty-inline-sdt']],
+        [wrap('<w:p><w:r><w:t>Before</w:t></w:r><w:del><w:sdt><w:sdtContent><w:r><w:delText>1–8</w:delText></w:r></w:sdtContent></w:sdt></w:del><w:r><w:t>.</w:t></w:r></w:p>'), ['hidden-inline-sdt']],
+        [inlineSdt('Placeholder-1', '<w:r><w:drawing/><w:t>1–8</w:t></w:r>'), ['drawing']],
+    ];
+    for (const [nonEditable, reasons] of expectedNonEditable) {
+        expect(revisionTextState(nonEditable)).toMatchObject({
+            protectedStructure: true, fieldOnlyProtection: false, protectionReasons: reasons,
+        });
     }
+    expect(revisionTextState(wrap('<w:p><w:pPr><w:pPrChange/></w:pPr><w:r><w:t>Styled</w:t></w:r></w:p>')).protectionReasons).toEqual(['pPrChange']);
+    expect(revisionTextState(wrap('<w:p><w:pPr><w:rPr><w:del/></w:rPr></w:pPr><w:r><w:t>Merged</w:t></w:r></w:p>')).protectionReasons).toEqual(['deleted-paragraph-mark']);
+    expect(revisionTextState(wrap('<w:p><w:r><w:footnoteReference w:id="1"/></w:r><w:r><w:t>Note</w:t></w:r></w:p>')).protectionReasons).toEqual(['footnoteReference']);
+
+    // Windows Word reviewed text wraps inline Citavi content controls in '<' and '>'.
+    const citaviField = '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        + '<w:r><w:instrText>ADDIN CitaviPlaceholder{eyJ0ZXh0IjoiNTcifQ==}</w:instrText></w:r>'
+        + '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        + '<w:r><w:t>57</w:t></w:r>'
+        + '<w:r><w:fldChar w:fldCharType="end"/></w:r>';
+    const citaviState = revisionTextState(inlineSdt('Placeholder-1', citaviField));
+    const winReviewed = 'Longevity<\u0013ADDIN CitaviPlaceholder{eyJ0ZXh0IjoiNTcifQ==}\u001457\u0015>.';
+    const projected = projectNativeText(citaviState, winReviewed);
+    expect(projected).not.toBeNull();
+    expect(projected.text).toBe('Longevity57.');
+    expect(projected.offsets[winReviewed.length - 1]).toBe(11);
+    expect(projected.offsets[winReviewed.length]).toBe(12);
+    // Plain inline SDT with/without angle-bracket delimiters, including literal '<' inside SDT.
+    expect(projectNativeText(plain, 'Longevity<1–8>.')?.text).toBe('Longevity1–8.');
+    expect(projectNativeText(plain, 'Longevity<1–8.')).toBeNull();
+    const ltSdt = revisionTextState(inlineSdt('Placeholder-1', '<w:r><w:t>&lt;x&gt;</w:t></w:r>'));
+    expect(projectNativeText(ltSdt, 'Longevity<x>.')?.text).toBe('Longevity<x>.');
+    expect(projectNativeText(ltSdt, 'Longevity<<x>>.')?.text).toBe('Longevity<x>.');
 });
 
 test('native manual and page break representations verify without ignoring meaningful character differences', async () => {
