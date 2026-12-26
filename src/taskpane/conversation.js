@@ -83,7 +83,7 @@ const WRITING_TURNS = new Set([
  * verbs (更新/丰富/充实/增补/扩写) require a document-ish object nearby, so
  * phrasings like "是谁更新的" stay out of the edit pipelines.
  */
-const EDIT_INTENT_RE = /\b(edit|revise|revision|polish|proofread|rewrite|redline|fix|amend|correct|improve|rephrase)\b|\bupdate\b.{0,20}\b(document|doc|content|text)\b|润色|修订|修改|批改|校对|改写|审改|修正|完善|(更新|充实|增补|扩写).{0,4}(文档|文章|内容|正文|文本|文字|段落|章节|故事|论文|报告)/i;
+const EDIT_INTENT_RE = /\b(edit|revise|revision|polish|proofread|rewrite|redline|fix|amend|correct|improve|rephrase)\b|\bupdate\b.{0,20}\b(document|doc|content|text)\b|润色|修订|修改|批改|校对|改写|审改|修正|完善|(更新|丰富|充实|增补|扩写).{0,4}(本文|全文|全篇|文档|文章|内容|正文|文本|文字|段落|章节|故事|论文|报告)/i;
 const SELECTION_REWRITE_RE = /\b(shorten|lengthen|translate|simplify|condense|expand)\b|\bmake\b.{0,25}\b(formal|concise|clearer|shorter|longer|readable|professional)\b|翻译|精简|缩短|简化|口语化|学术化|改进|改一下|改好/i;
 
 const ZH_DATE_FORMAT_RE = /日期(?:的)?格式(?!\s*(?:示例|例子|的(?:字体|字号|颜色|样式)))/;
@@ -519,12 +519,16 @@ export function countIntentFamilies(text) {
     if (looksLikeIllustrationIntent(text)) count++;
     const table = looksLikeTableIntent(text);
     if (table) count++;
-    if (!table && looksLikeAppendIntent(text)) count++;
+    const append = !table && looksLikeAppendIntent(text);
+    if (append) count++;
     if (looksLikePageLayoutIntent(text)) count++;
     // Layout's "line numbering" and "header distance" are not a second
     // text-formatting request. Independent font/paragraph terms still count.
     if (looksLikeFormatIntent(text.replace(new RegExp(PAGE_LAYOUT_RE.source, 'gi'), ''))) count++;
-    if (looksLikeEditIntent(text)) count++;
+    // Continuation phrasing alongside an append target ("继续丰富内容，并追加到文档末尾")
+    // describes the appended prose rather than a separate in-place edit pass.
+    const editText = append ? text.replace(/继续.{0,4}(?:丰富|充实|增补|扩写).{0,4}(?:内容|正文|文本|文字)/gi, '') : text;
+    if (looksLikeEditIntent(editText)) count++;
     if (looksLikeCleanupIntent(text) && !looksLikeFormatIntent(text)) count++;
     return count;
 }
@@ -699,7 +703,7 @@ export function routeTurn(text, {
         const docCompound = !imageSelected && looksLikeDocumentImageIntent(actionText) ? 1 : 0;
         const tableDocCompound = (!hasMultiCellTableRegion || explicitScope === 'document') && looksLikeDocumentTableIntent(actionText) ? 1 : 0;
         const proseAndFormat = editHint.needsDocumentEdit && looksLikeFormatIntent(actionText);
-        const actionCount = (actionText.match(/插入|添加|增加|创建|生成|修改|调整|润色|删除|加粗|设置|补充|整合|统一|压缩|精简|缩短|扩写|续写|\b(?:insert|add|create|edit|format|remove|delete|bold|revise|rewrite|polish|shorten|summarize|expand)\b/gi) || []).length;
+        const actionCount = (actionText.match(/插入|添加|增加|创建|生成|修改|调整|润色|删除|加粗|设置|补充|整合|统一|压缩|精简|缩短|扩写|续写|丰富|充实|\b(?:insert|add|create|edit|format|remove|delete|bold|revise|rewrite|polish|shorten|summarize|expand|enrich)\b/gi) || []).length;
         const crossActionSequence = !looksLikeQuestion(trimmed) && !imageSelected && !hasMultiCellTableRegion
             && !editHint.needsStructureEdit
             && /(?:然后|接着|随后|并且|并|同时|再|以及|[，,;；]|\b(?:then|and|as well as)\b)/i.test(actionText)

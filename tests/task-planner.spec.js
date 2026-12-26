@@ -287,4 +287,10 @@ describe('auditable capability plans', () => {
       review: { complete: true, summary: 'Covered' },
     });
   });
+
+  test('planner prompt routes whole-document enrichment to edit and forbids inventing optional formatting', () => {
+    const [system] = buildPlanMessages('深度丰富本文', { hasSelection: false });
+    expect(system.content).toContain('Use edit (not document_edit) for broad whole-document polishing, rewriting, expanding, or enriching');
+    expect(system.content).toContain('Never copy optional capability features (such as bold/italic formatting)');
+  });
 });

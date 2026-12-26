@@ -15,9 +15,65 @@
 import { FINISH_TOOL, TOOL_LOOP_LIMITS } from './tool-registry.js';
 import { extractJsonObject, balancedJsonCandidates } from './json-utils.js';
 
+const DSML_INVOKE_RE = /<[|｜\s]*DSML[|｜\s]*invoke\s+name="([^"]+)"[^>]*>([\s\S]*?)<\/[|｜\s]*DSML[|｜\s]*invoke>/g;
+const DSML_PARAM_RE = /<[|｜\s]*DSML[|｜\s]*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?[^>]*>([\s\S]*?)<\/[|｜\s]*DSML[|｜\s]*parameter>/g;
+
 /**
- * Extracts the first JSON object from a model reply, tolerating code fences
- * and surrounding prose (both common with smaller models). Shared
+ * Normalizes DeepSeek-style DSML tool-call markup (e.g.
+ * `<｜DSML｜invoke name="read_blocks"><｜DSML｜parameter name="args" string="false">{...}</｜DSML｜parameter></｜DSML｜invoke>`)
+ * into the standard `{ tool, args }` object. Returns null when the reply
+ * does not contain DSML invoke tags.
+ *
+ * @param {string} raw
+ * @returns {{tool: string, args: object}|null}
+ * @private
+ */
+function _extractDsmlToolCall(raw) {
+    const text = String(raw || '');
+    if (!text.includes('DSML')) return null;
+    const calls = [];
+    for (const match of text.matchAll(DSML_INVOKE_RE)) {
+        const tool = match[1].trim();
+        const body = match[2] || '';
+        const params = Array.from(body.matchAll(DSML_PARAM_RE));
+        let args = {};
+        if (params.length === 1 && params[0][1] === 'args') {
+            const [, , isString, value] = params[0];
+            if (isString !== 'true') {
+                args = extractJsonObject(value, {
+                    noObjectMessage: 'DSML args parameter contains no JSON object',
+                    parseFailedPrefix: 'JSON parse failed: ',
+                });
+            }
+        } else {
+            for (const [, name, isString, value] of params) {
+                if (isString === 'true') {
+                    args[name] = value;
+                } else {
+                    try {
+                        args[name] = JSON.parse(value.trim());
+                    } catch (err) {
+                        if (isString === 'false') {
+                            throw new Error(`JSON parse failed: ${err.message}`);
+                        }
+                        args[name] = value;
+                    }
+                }
+            }
+        }
+        calls.push({ tool, args });
+    }
+    if (!calls.length) return null;
+    if (calls.length > 1 && calls.some((call) => _callFingerprint(call.tool, call.args)
+        !== _callFingerprint(calls[0].tool, calls[0].args))) {
+        throw new Error('reply contains multiple different tool calls; submit exactly one call per reply');
+    }
+    return calls[0];
+}
+
+/**
+ * Extracts the first JSON object from a model reply, tolerating code fences,
+ * surrounding prose, and DeepSeek DSML tool-call markup. Shared
  * implementation (json-utils): balanced-candidate scanning plus
  * string-aware trailing-comma recovery.
  *
@@ -27,6 +83,8 @@ import { extractJsonObject, balancedJsonCandidates } from './json-utils.js';
  * @private
  */
 function _extractJsonObject(raw) {
+    const dsml = _extractDsmlToolCall(raw);
+    if (dsml) return dsml;
     const parsed = extractJsonObject(raw, {
         noObjectMessage: 'reply contains no JSON object',
         parseFailedPrefix: 'JSON parse failed: ',
@@ -57,7 +115,7 @@ function _extractJsonObject(raw) {
  * the send wrapper's job, not the loop's.
  *
  * @param {{ok?: boolean, result?: *, error?: string, attachmentWarning?: string,
- *   attachments?: Array<{dataUrl: string}>}} observation
+ *   attachments?: Array<{dataUrl: string}>, supersedesKey?: string}} observation
  * @returns {{role: string, content: string|Array<object>}}
  * @private
  */
@@ -77,7 +135,7 @@ function _observationMessage(observation) {
         attachments.push(dataUrl);
     }
 
-    const { attachments: _drop, ...body } = observation;
+    const { attachments: _drop, supersedesKey: _dropKey, ...body } = observation;
     if (omitted > 0) {
         body.attachmentWarning = `${omitted} image attachment(s) were omitted because they exceeded the request budget.`;
     }
@@ -292,17 +350,21 @@ function _callFingerprint(name, args) {
  * @param {Array<{role: string, content: string}>} [args.conversationHistory] - Prior user/assistant turns
  * @param {Array<{name: string}>} args.tools - Registered tool specs (names validate calls)
  * @param {function(string, object): Promise<{ok: boolean, result?: *, error?: string,
- *   attachments?: Array<{dataUrl: string}>}>} args.execute -
+ *   attachments?: Array<{dataUrl: string}>, supersedesKey?: string}>} args.execute -
  *   Host-side dispatch: (toolName, args) → observation; attachments ride the
  *   next user message as image inputs (see _observationMessage)
  * @param {function(Array<{role: string, content: string|Array<object>}>): Promise<string>} args.send -
  *   LLM transport: messages → assistant reply text (content may be a
  *   multimodal parts array on attachment-bearing observations)
  * @param {number} [args.maxSteps=TOOL_LOOP_LIMITS.MAX_STEPS_DEFAULT]
+ * @param {number} [args.maxProtocolRetries=0] - Extra attempts granted for
+ *   malformed-protocol / unknown-tool replies (bounded and broken by 3
+ *   consecutive protocol failures) so format hiccups do not consume execution
+ *   steps.
  * @param {AbortSignal} [args.signal]
  * @param {function(object): Promise<{ok: boolean, error?: string}>} [args.validateFinish] -
  *   Optional task-specific completion gate. A refusal becomes an observation so the agent can repair its work.
- * @param {function({step: number, call: {tool: string, args: object}|null,
+ * @param {function({step: number, effectiveStep?: number, call: {tool: string, args: object}|null,
  *   ok: boolean|null, text: string}): void} [args.onStep] - Per-event hook
  *   (model reply, each observation) for UI activity
  * @returns {Promise<{finished: boolean, reason: 'finish'|'step-limit'|'repeat-limit',
@@ -315,7 +377,7 @@ function _callFingerprint(name, args) {
  */
 export async function runToolLoop({
     systemPrompt, taskPrompt, tools, execute, send, conversationHistory = [],
-    maxSteps = TOOL_LOOP_LIMITS.MAX_STEPS_DEFAULT, signal, onStep, validateFinish,
+    maxSteps = TOOL_LOOP_LIMITS.MAX_STEPS_DEFAULT, maxProtocolRetries = 0, signal, onStep, validateFinish,
 }) {
     const known = new Set((Array.isArray(tools) ? tools : []).map((t) => t.name));
     /** @type {Array<{role: string, content: string | Array<object>}>} */
@@ -328,8 +390,12 @@ export async function runToolLoop({
         { role: 'user', content: `${_boundedInitial(taskPrompt, 'task prompt')}\n\nBegin.` },
     ];
     const budgetState = { task: messages[messages.length - 1], placeholder: null, evicted: 0 };
+    const supersedeTags = new WeakMap();
     const calls = [];
     let steps = 0;
+    let effectiveSteps = 0;
+    let protocolRetries = 0;
+    let consecutiveProtocolErrors = 0;
     let summary = null;
     let lastFingerprint = null;
     let repeatCount = 0;
@@ -338,8 +404,21 @@ export async function runToolLoop({
             throw new DOMException('The operation was aborted.', 'AbortError');
         }
     };
+    const recordProtocolError = (errorText, callInfo = null) => {
+        consecutiveProtocolErrors++;
+        if (protocolRetries < maxProtocolRetries && consecutiveProtocolErrors < 3) {
+            protocolRetries++;
+        } else {
+            effectiveSteps++;
+        }
+        const observation = maxProtocolRetries > 0
+            ? { ok: false, error: errorText, remainingSteps: Math.max(0, maxSteps - effectiveSteps) }
+            : { ok: false, error: errorText };
+        messages.push({ role: 'user', content: JSON.stringify(observation) });
+        if (onStep) onStep({ step: steps, effectiveStep: effectiveSteps, call: callInfo, ok: false, text: errorText });
+    };
 
-    while (steps < maxSteps) {
+    while (effectiveSteps < maxSteps) {
         checkAbort();
         // Fit BEFORE sending, including the observation just added. This is a
         // hard invariant over the actual request, not an accounting estimate.
@@ -350,7 +429,7 @@ export async function runToolLoop({
             ? rawReply.slice(0, TOOL_LOOP_LIMITS.MAX_RESPONSE_CHARS)
             : rawReply;
         steps++;
-        if (onStep) onStep({ step: steps, call: null, ok: null, text: reply });
+        if (onStep) onStep({ step: steps, effectiveStep: effectiveSteps, call: null, ok: null, text: reply });
         checkAbort();
         messages.push({ role: 'assistant', content: reply });
 
@@ -358,42 +437,41 @@ export async function runToolLoop({
         try {
             call = _extractJsonObject(reply);
         } catch (err) {
-            const observation = { ok: false, error: `Protocol violation: ${err.message}. Reply with exactly one JSON object: {"tool":"<name>","args":{...}}` };
-            messages.push({ role: 'user', content: JSON.stringify(observation) });
-            if (onStep) onStep({ step: steps, call: null, ok: false, text: observation.error });
+            recordProtocolError(`Protocol violation: ${err.message}. Reply with exactly one JSON object: {"tool":"<name>","args":{...}}`);
             continue;
         }
 
         const name = call.tool;
         const toolArgs = (call.args && typeof call.args === 'object' && !Array.isArray(call.args)) ? call.args : {};
         if (typeof name !== 'string' || name.length === 0) {
-            const observation = { ok: false, error: 'Protocol violation: missing "tool" string.' };
-            messages.push({ role: 'user', content: JSON.stringify(observation) });
-            if (onStep) onStep({ step: steps, call: null, ok: false, text: observation.error });
+            recordProtocolError('Protocol violation: missing "tool" string.');
             continue;
         }
         if (name === FINISH_TOOL) {
+            consecutiveProtocolErrors = 0;
+            effectiveSteps++;
             if (validateFinish) {
                 const checked = await validateFinish(toolArgs);
                 checkAbort();
                 if (!checked?.ok) {
                     const observation = { ok: false, error: checked?.error || 'Task completion checks have not passed.' };
                     messages.push({ role: 'user', content: JSON.stringify(observation) });
-                    if (onStep) onStep({ step: steps, call: { tool: name, args: toolArgs }, ok: false, text: observation.error });
+                    if (onStep) onStep({ step: steps, effectiveStep: effectiveSteps, call: { tool: name, args: toolArgs }, ok: false, text: observation.error });
                     continue;
                 }
             }
             summary = typeof toolArgs.summary === 'string' ? toolArgs.summary : '';
-            if (onStep) onStep({ step: steps, call: { tool: name, args: toolArgs }, ok: true, text: summary });
+            if (onStep) onStep({ step: steps, effectiveStep: effectiveSteps, call: { tool: name, args: toolArgs }, ok: true, text: summary });
             checkAbort();
             return { finished: true, reason: 'finish', steps, summary, calls };
         }
         if (!known.has(name)) {
-            const observation = { ok: false, error: `Unknown tool "${name}". Available: ${[...known, FINISH_TOOL].join(', ')}.` };
-            messages.push({ role: 'user', content: JSON.stringify(observation) });
-            if (onStep) onStep({ step: steps, call: { tool: name, args: toolArgs }, ok: false, text: observation.error });
+            recordProtocolError(`Unknown tool "${name}". Available: ${[...known, FINISH_TOOL].join(', ')}.`);
             continue;
         }
+
+        consecutiveProtocolErrors = 0;
+        effectiveSteps++;
 
         // Consecutive-repeat guard: a model stuck on one call (typically a
         // failing one it keeps retrying verbatim) otherwise burns the whole
@@ -405,7 +483,7 @@ export async function runToolLoop({
                 const error = `Repeated the identical call to "${name}" ${repeatCount} times in a row. `
                     + 'Stopping to avoid a loop — change the arguments, try a different tool, '
                     + 'or call finish with what you have.';
-                if (onStep) onStep({ step: steps, call: { tool: name, args: toolArgs }, ok: false, text: error });
+                if (onStep) onStep({ step: steps, effectiveStep: effectiveSteps, call: { tool: name, args: toolArgs }, ok: false, text: error });
                 checkAbort();
                 return { finished: false, reason: 'repeat-limit', steps, summary: null, calls };
             }
@@ -428,10 +506,30 @@ export async function runToolLoop({
             observation = { ok: false, error: `Tool execution failed: ${err.message}` };
         }
         calls.push({ tool: name, ok: observation.ok !== false });
-        messages.push(_observationMessage(observation));
+        const supersedesKey = typeof observation.supersedesKey === 'string' && observation.supersedesKey
+            ? observation.supersedesKey : null;
+        if (supersedesKey) {
+            for (let i = 0; i < messages.length; i++) {
+                if (supersedeTags.get(messages[i]) === supersedesKey) {
+                    const replacement = {
+                        role: 'user',
+                        content: JSON.stringify({
+                            ok: true,
+                            superseded: true,
+                            note: `Earlier ${supersedesKey} observation superseded by a newer snapshot below.`,
+                        }),
+                    };
+                    messages[i] = replacement;
+                }
+            }
+        }
+        const obsMessage = _observationMessage(observation);
+        if (supersedesKey) supersedeTags.set(obsMessage, supersedesKey);
+        messages.push(obsMessage);
         if (onStep) {
             onStep({
                 step: steps,
+                effectiveStep: effectiveSteps,
                 call: { tool: name, args: toolArgs },
                 ok: observation.ok !== false,
                 text: observation.ok === false ? observation.error : JSON.stringify(observation.result ?? {}),

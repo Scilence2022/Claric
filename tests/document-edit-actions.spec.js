@@ -521,3 +521,16 @@ test('no-op and failed sessions do not leave anchors', async () => {
     await expect(prepareDocumentEdit(w.deps, { instruction: 'Insert discussion' })).rejects.toThrow('Review failed');
     expect(w.bookmarks.size).toBe(0);
 });
+
+test('fallback paragraph XML validation failure preserves the original range_ooxml diagnostic stage', async () => {
+    const w = world(['', 'Mechanism.', '']);
+    const warning = jest.fn();
+    w.failRangeOoxml.add(w.paragraphs[0].key);
+    w.failRangeOoxml.add(w.paragraphs[2].key);
+    w.paragraphs[0].xmlOverride = '<w:body xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:body>';
+    w.paragraphs[2].xmlOverride = '<w:body xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:body>';
+    const snapshot = await readDocumentEditSnapshot({ onWarning: warning });
+    expect(snapshot.blocks[0]).toMatchObject({ structureUnavailable: true, structureError: { stage: 'range_ooxml' } });
+    expect(snapshot.blocks[2]).toMatchObject({ structureUnavailable: true, structureError: { stage: 'range_ooxml' } });
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('p-1 (range_ooxml), p-3 (range_ooxml)'));
+});

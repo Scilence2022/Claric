@@ -592,4 +592,96 @@ describe('runToolLoop', () => {
             }
         });
     });
+
+    describe('DSML normalization, protocol retries and superseded observations', () => {
+        test('parses DeepSeek fullwidth and ASCII DSML tool calls with args JSON', async () => {
+            const dsmlFullwidth = '<｜｜DSML｜｜ calls>\n'
+                + '<｜｜DSML｜｜ invoke name="set_cell">\n'
+                + '<｜｜DSML｜｜ parameter name="args" string="false">{"row": 2, "col": 3, "text": "hello"}</｜｜DSML｜｜ parameter>\n'
+                + '</｜｜DSML｜｜ invoke>\n'
+                + '</｜｜DSML｜｜ calls>';
+            const dsmlNamedParams = '<|DSML|invoke name="set_cell">'
+                + '<|DSML|parameter name="row" string="false">4</|DSML|parameter>'
+                + '<|DSML|parameter name="text" string="true">world</|DSML|parameter>'
+                + '</|DSML|invoke>';
+            const { send } = makeLoop({
+                replies: [dsmlFullwidth, dsmlNamedParams, '{"tool":"finish","args":{"summary":"ok"}}'],
+            });
+            const execute = jest.fn(async () => ({ ok: true, result: {} }));
+            const out = await runToolLoop({
+                systemPrompt: 'SYS', taskPrompt: 'TASK', tools: TOOLS, execute, send,
+            });
+            expect(out.finished).toBe(true);
+            expect(execute).toHaveBeenNthCalledWith(1, 'set_cell', { row: 2, col: 3, text: 'hello' });
+            expect(execute).toHaveBeenNthCalledWith(2, 'set_cell', { row: 4, text: 'world' });
+        });
+
+        test('rejects multiple different DSML calls in a single reply', async () => {
+            const multiDsml = '<｜DSML｜invoke name="set_cell"><｜DSML｜parameter name="args" string="false">{"row":1}</｜DSML｜parameter></｜DSML｜invoke>'
+                + '<｜DSML｜invoke name="set_cell"><｜DSML｜parameter name="args" string="false">{"row":2}</｜DSML｜parameter></｜DSML｜invoke>';
+            const { send, sent } = makeLoop({
+                replies: [multiDsml, '{"tool":"finish","args":{"summary":"ok"}}'],
+            });
+            const execute = jest.fn();
+            const out = await runToolLoop({
+                systemPrompt: 'SYS', taskPrompt: 'TASK', tools: TOOLS, execute, send,
+            });
+            expect(out.finished).toBe(true);
+            expect(execute).not.toHaveBeenCalled();
+            expect(sent[1][3].content).toContain('multiple different tool calls');
+        });
+
+        test('maxProtocolRetries keeps format hiccups from consuming execution steps while bounding consecutive failures', async () => {
+            const { send, sent } = makeLoop({
+                replies: [
+                    'not json',
+                    '{"tool":"unknown_tool","args":{}}',
+                    '{"tool":"set_cell","args":{"row":1,"col":1,"text":"a"}}',
+                    '{"tool":"finish","args":{"summary":"done"}}',
+                ],
+            });
+            const execute = jest.fn(async () => ({ ok: true, result: {} }));
+            const out = await runToolLoop({
+                systemPrompt: 'SYS', taskPrompt: 'TASK', tools: TOOLS, execute, send,
+                maxSteps: 2, maxProtocolRetries: 4,
+            });
+            expect(out.finished).toBe(true);
+            expect(out.steps).toBe(4);
+            expect(JSON.parse(sent[1][3].content).remainingSteps).toBe(2);
+
+            // Three consecutive protocol failures still consume steps and terminate cleanly.
+            const stuck = makeLoop({ replies: ['bad json'] });
+            const aborted = await runToolLoop({
+                systemPrompt: 'SYS', taskPrompt: 'TASK', tools: TOOLS,
+                execute: jest.fn(), send: stuck.send, maxSteps: 1, maxProtocolRetries: 4,
+            });
+            expect(aborted.finished).toBe(false);
+            expect(aborted.reason).toBe('step-limit');
+            expect(aborted.steps).toBe(3);
+        });
+
+        test('supersedesKey collapses earlier observations with the same key', async () => {
+            const { send, sent } = makeLoop({
+                replies: [
+                    '{"tool":"get_state","args":{"v":1}}',
+                    '{"tool":"get_state","args":{"v":2}}',
+                    '{"tool":"finish","args":{"summary":"done"}}',
+                ],
+            });
+            const execute = jest.fn(async (_name, args) => ({
+                ok: true, result: { version: args.v, payload: `DATA_${args.v}` }, supersedesKey: 'draft_snapshot',
+            }));
+            const out = await runToolLoop({
+                systemPrompt: 'SYS', taskPrompt: 'TASK', tools: TOOLS, execute, send,
+            });
+            expect(out.finished).toBe(true);
+            // Before the second call, the first observation is intact.
+            expect(sent[1][3].content).toContain('DATA_1');
+            // After the second call, the first observation is superseded and the second is kept in full.
+            expect(sent[2][3].content).not.toContain('DATA_1');
+            expect(JSON.parse(sent[2][3].content)).toMatchObject({ ok: true, superseded: true });
+            expect(sent[2][5].content).toContain('DATA_2');
+            expect(JSON.parse(sent[2][5].content).supersedesKey).toBeUndefined();
+        });
+    });
 });
