@@ -290,3 +290,55 @@ test('an insertion after a 30,000-character paragraph is reviewed with a bounded
     expect(JSON.parse(reviewRequest[1].content).after.find((b) => b.id === 'p2').text)
         .toMatch(/^\[… unchanged text elided: characters 0–\d+ of \d+ …\].*Data-quality log end\.$/);
 });
+
+test('format_new and review-directed repairs can validate without redundant read_draft and carry prior issues', async () => {
+    const send = scripted([
+        contract, read, insert, call('read_draft'),
+        call('stage_patch', { operations: [{ kind: 'format_new', blockId: 'draft-1', format: { bold: true }, reason: 'Emphasis.' }] }),
+        call('validate_patch'), review({ satisfied: false, issues: ['Clarify XXX scope.'] }),
+        call('stage_patch', { operations: [{ kind: 'replace', blockId: 'draft-1', text: 'Scoped XXX discussion.', reason: 'Clarify.' }] }),
+        call('validate_patch'), review(), finish,
+    ]);
+    const result = await runDocumentEditSession({ snapshot, instruction: 'Insert and bold XXX.', send });
+    expect(result.status).toBe('staged');
+    const systemPrompt = send.mock.calls[0][0][0].content;
+    expect(systemPrompt).toContain('never call format_new as a top-level tool');
+    const reviewCalls = send.mock.calls.filter(([messages]) => messages[0].content.startsWith('Review a PROPOSED'));
+    expect(reviewCalls).toHaveLength(2);
+    expect(reviewCalls[0][0][0].content).toContain('single exhaustive pass');
+    expect(JSON.parse(reviewCalls[1][0][1].content).previousReviewIssues).toEqual(['Clarify XXX scope.']);
+});
+
+test('a review-directed repair on the final step triggers one terminal validation instead of discarding valid work', async () => {
+    const send = scripted([
+        contract, read, insert, call('read_draft'), call('validate_patch'),
+        review({ satisfied: false, issues: ['Clarify transition.'] }),
+        // Step 6 (final step of maxSteps: 6) repairs the issue.
+        call('stage_patch', { operations: [{ kind: 'replace', blockId: 'draft-1', text: 'Repaired XXX discussion.', reason: 'Fix transition.' }] }),
+        // Host automatically runs terminal validation using the remaining review budget.
+        review({ summary: 'Repaired draft approved.' }),
+    ]);
+    const result = await runDocumentEditSession({ snapshot, instruction: 'Insert XXX.', send, maxSteps: 6 });
+    expect(result).toMatchObject({ status: 'staged', completedByValidation: true, summary: 'Repaired draft approved.' });
+    expect(result.patch.changes[0].paragraphs).toEqual(['Repaired XXX discussion.']);
+});
+
+test('earlier read_draft observations are superseded and DSML tool calls work end to end', async () => {
+    const dsmlContract = '<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="set_edit_contract"><｜｜DSML｜｜ parameter name="args" string="false">'
+        + '{"goal":"Integrate XXX","requirements":["Discuss XXX before limitations"]}'
+        + '</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>';
+    const requests = [];
+    const replies = [
+        dsmlContract, read, insert, call('read_draft'),
+        call('stage_patch', { operations: [{ kind: 'replace', blockId: 'draft-1', text: 'Updated XXX.', reason: 'Polish.' }] }),
+        call('read_draft'), call('validate_patch'), review(), finish,
+    ];
+    const send = jest.fn(async (messages) => {
+        requests.push(JSON.parse(JSON.stringify(messages)));
+        return replies.shift();
+    });
+    const result = await runDocumentEditSession({ snapshot, instruction: 'Insert XXX.', send });
+    expect(result.status).toBe('staged');
+    const finishRequest = requests[requests.length - 1];
+    expect(finishRequest.some((m) => typeof m.content === 'string' && m.content.includes('"superseded":true'))).toBe(true);
+});

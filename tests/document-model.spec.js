@@ -337,3 +337,26 @@ describe('review preview with very long unchanged neighbours', () => {
         expect(() => model.preview()).toThrow(/Review context is too large: the proposed changes alone exceed 60000 characters/);
     });
 });
+
+test('insert accepts inline format, batch reason acts as fallback, and section labels stay bounded', () => {
+    const longHeading = '这是一个非常长的被误标为标题的正文段落'.repeat(6);
+    const source = { id: 's2', blocks: [
+        { id: 'p1', text: longHeading, headingLevel: 2, section: longHeading },
+        { id: 'p2', text: 'Body one.', section: longHeading },
+        { id: 'p3', text: 'Body two.', section: longHeading },
+    ] };
+    const model = ready(source);
+    expect(model.outline().blocks[1].section.length).toBeLessThanOrEqual(80);
+    const staged = model.stage({
+        reason: 'Batch enrichment.',
+        operations: [
+            { kind: 'insert', afterId: 'p2', paragraphs: ['Key thesis.'], format: { bold: true } },
+            { kind: 'replace', blockId: 'p3', text: 'Expanded body two.' },
+        ],
+    });
+    expect(staged.addedIds).toEqual(['draft-1']);
+    expect(model.compile().changes[0]).toMatchObject({ kind: 'insert', paragraphFormats: [{ bold: true }], reason: 'Batch enrichment.' });
+    expect(model.compile().changes[1]).toMatchObject({ kind: 'replace', blockId: 'p3', reason: 'Batch enrichment.' });
+    expect(() => model.stage({ operations: [{ kind: 'replace', blockId: 'p2', text: 'No reason.' }] }))
+        .toThrow(/operations\[0\] \(replace p2\)/);
+});

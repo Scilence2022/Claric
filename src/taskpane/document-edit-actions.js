@@ -154,7 +154,7 @@ export async function readDocumentEditSnapshot({ signal, onWarning, selectionOnl
                 structureUnavailable = true; firstFailure ||= error; xml[index] = null;
                 structureFingerprint = null;
                 text = clean(record.rawText);
-                failures.set(index, structureError('xml_validation', error));
+                if (!failures.has(index)) failures.set(index, structureError('xml_validation', error));
             }
         }
         const headingLevel = getHeadingLevel(record.styleBuiltIn) || mapStyleToHeadingLevel(record.style || '') || inferHeadingLevel(text);

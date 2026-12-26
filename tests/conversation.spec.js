@@ -480,6 +480,15 @@ describe('routeTurn', () => {
     expect(turn.instruction).toBe('丰富内容并更新文档');
   });
 
+  test.each(['深度丰富本文', '丰富全文内容', '充实本文', '能帮我深度丰富本文吗？'])(
+    'whole-document enrichment request "%s" routes directly to doc-edit',
+    (instruction) => {
+      const turn = routeTurn(instruction, { hasSelection: false, skills: BUILTIN_SKILLS });
+      expect(turn.type).toBe(TURN_TYPE.DOC_EDIT);
+      expect(turn.instruction).toBe(instruction);
+    },
+  );
+
   test('update/enrich verbs need a document-ish object ("是谁更新的" stays out)', () => {
     // No edit intent hit, no question lead: ambiguous -> planner classify.
     const turn = routeTurn('文档最后是谁更新的', { hasSelection: false, skills: BUILTIN_SKILLS });

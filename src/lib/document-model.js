@@ -90,7 +90,7 @@ export function createDocumentModel(snapshot) {
         const reasons = b.readOnlyReasons || [b.structureUnavailable && 'structure_unavailable',
             b.headingLevel && 'heading', b.inTable && 'table', b.isListItem && 'list',
             b.readOnly && !b.structureUnavailable && !b.headingLevel && !b.inTable && !b.isListItem && 'protected_structure'].filter(Boolean);
-        return { id: b.id, headingLevel: b.headingLevel || 0, section: b.section || '',
+        return { id: b.id, headingLevel: b.headingLevel || 0, section: (b.section || '').slice(0, 80),
             hasRevisions: !!b.hasRevisions, textVersion: 'current',
             readOnly: !!b.readOnly, readOnlyReasons: reasons, inTable: !!b.inTable,
             canReplace: !b.readOnly && (!b.original || inScope(b.id)),
@@ -176,11 +176,18 @@ export function createDocumentModel(snapshot) {
     function stage(args) {
         if (!contract) fail('Call set_edit_contract before editing.');
         if (!Array.isArray(args.operations) || !args.operations.length || args.operations.length > 12) fail('Stage 1–12 operations at a time.');
+        const batchReason = typeof args.reason === 'string' && args.reason.trim() ? args.reason : undefined;
+        const opReason = (op, label, opIndex) => {
+            const raw = op.reason === undefined ? batchReason : op.reason;
+            return text(raw, `${label} on operations[${opIndex}] (${op.kind}${op.blockId ? ` ${op.blockId}` : ''})`, 1000);
+        };
         const next = draft.map((b) => ({ ...b }));
         const nextMoves = moves.slice();
         let nextSequence = sequence;
-        for (const op of args.operations) {
-            if (!op || typeof op !== 'object') fail('Invalid operation.');
+        const addedIds = [];
+        for (let opIndex = 0; opIndex < args.operations.length; opIndex++) {
+            const op = args.operations[opIndex];
+            if (!op || typeof op !== 'object') fail(`Invalid operation at operations[${opIndex}].`);
             if (op.kind === 'move') {
                 if ((op.afterId == null) === (op.beforeId == null)) fail('Specify one destination using beforeId or afterId.');
                 const first = next.indexOf(block(op.firstId, next));
@@ -190,7 +197,7 @@ export function createDocumentModel(snapshot) {
                 const side = op.afterId == null ? 'before' : 'after';
                 const blockIds = source.map((b) => b.id);
                 const move = { kind: 'move', id: `move-${op.firstId}`, blockIds, targetId: target.id, side,
-                    reason: text(op.reason, 'move reason', 1000) };
+                    reason: opReason(op, 'move reason', opIndex) };
                 const { start, end, gap, destination } = resolveDocumentMove(next.map((b) => b.id), move);
                 if (!target.canAnchorMove || source.some((b) => b.canMove !== true)) fail('Move requires verified body paragraphs without protected content or unresolved revisions, and a verified body destination.');
                 if (blockIds.some((id, index) => originalPositions.get(id) !== originalPositions.get(blockIds[0]) + index)) fail('Choose a source that was also contiguous in the original Word document.');
@@ -226,13 +233,17 @@ export function createDocumentModel(snapshot) {
                 if (authorized && [left, right].some((b) => b && !authorized.has(b.id))) fail('Insertion gap is outside the selected paragraphs.');
                 if ((!left || left.inTable) && (!right || right.inTable)) fail('Cannot insert prose inside a table. Choose a body paragraph.');
                 if (!Array.isArray(op.paragraphs) || !op.paragraphs.length || op.paragraphs.length > 12) fail('Insert 1–12 paragraphs.');
-                const reason = text(op.reason, 'placement reason', 1000);
+                const format = op.format === undefined ? null : insertedFormat(op.format);
+                const reason = opReason(op, 'placement reason', opIndex);
                 for (const value of op.paragraphs) {
                     const content = text(value, 'paragraph');
                     if (/[\r\n]/.test(content)) fail('Each paragraph must be a single block; use multiple array entries.');
                     do { nextSequence++; } while (originals.has(`draft-${nextSequence}`));
-                    next.splice(index++, 0, { id: `draft-${nextSequence}`, text: content, original: false,
-                        reason, headingLevel: 0, section: anchor.section || '', readOnly: false, inTable: false });
+                    const id = `draft-${nextSequence}`;
+                    addedIds.push(id);
+                    next.splice(index++, 0, { id, text: content, original: false,
+                        reason, headingLevel: 0, section: anchor.section || '', readOnly: false, inTable: false,
+                        ...(format ? { format } : {}) });
                 }
             } else if (op.kind === 'replace') {
                 if (typeof op.blockId !== 'string' || !op.blockId) fail('replace requires blockId, text and reason. Use blockId for the original or draft ID, not id.');
@@ -243,13 +254,13 @@ export function createDocumentModel(snapshot) {
                 const content = text(op.text, 'replacement');
                 if (/[\r\n]/.test(content)) fail('A replacement must remain one paragraph. Insert additional paragraphs separately.');
                 target.text = content;
-                target.reason = text(op.reason, 'edit reason', 1000);
+                target.reason = opReason(op, 'edit reason', opIndex);
             } else if (op.kind === 'format_new') {
                 if (typeof op.blockId !== 'string' || !op.blockId) fail('format_new requires blockId, format and reason.');
                 const target = block(op.blockId, next);
                 if (target.original) fail('format_new can only target a newly inserted draft paragraph.');
                 target.format = insertedFormat(op.format);
-                target.reason = [target.reason, text(op.reason, 'format reason', 1000)].filter(Boolean).join('; ');
+                target.reason = [target.reason, opReason(op, 'format reason', opIndex)].filter(Boolean).join('; ');
             } else if (op.kind === 'discard') {
                 if (typeof op.blockId !== 'string' || !op.blockId) fail('discard requires blockId.');
                 const target = block(op.blockId, next);
@@ -269,7 +280,8 @@ export function createDocumentModel(snapshot) {
         moves = nextMoves;
         sequence = nextSequence;
         revision++;
-        return { revision, changes: compile().changes, message: 'Draft updated; Word has not been changed. Read the draft and validate it before finishing.' };
+        return { revision, changes: compile().changes, ...(addedIds.length ? { addedIds } : {}),
+            message: 'Draft updated; Word has not been changed. Read the draft before your first validation; after review-directed repairs or format_new you may validate directly.' };
     }
     function preview() {
         const patch = compile();
